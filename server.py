@@ -246,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
         # NATIVE iOS onboarding (verify-first). App-gated inside the handlers by the
         # X-Caloria-App secret; no Turnstile. The website flow is untouched.
         "/api/app/verify/start", "/api/app/verify/check", "/api/app/register",
-        "/api/app/iap/grant",
+        "/api/app/login", "/api/app/iap/grant",
         # Winter Arc one-click product-announcement unsubscribe (token-based).
         "/api/winterarc/unsubscribe",
         # Recovery/marketing one-click unsubscribe (token-based, public).
@@ -747,6 +747,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/app/verify/start": self._app_verify_start,
             "/api/app/verify/check": self._app_verify_check,
             "/api/app/register": self._app_register,
+            "/api/app/login": self._app_login,
             "/api/app/iap/grant": self._app_iap_grant,
             "/api/analyze": self._analyze,
             "/api/correct": self._correct,
@@ -1122,6 +1123,24 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, appauth.register(
                 data.get("email"), data.get("password"), data.get("name", ""), data.get("profile")))
         except appauth.AppAuthError as e:
+            self._send(e.code, {"error": e.message})
+
+    def _app_login(self, data):
+        # NATIVE iOS login. Additive + isolated: the website login /api/auth/login
+        # and its Cloudflare Turnstile are untouched. The native client is gated by
+        # the X-Caloria-App secret (app_secret_ok) INSTEAD of the browser Turnstile
+        # widget, with the SAME per-IP + per-account rate limits as the web login.
+        # Accounts, password hashing, ban/deactivation gates and session tokens are
+        # the shared auth.login. Nothing is duplicated and no website code changes.
+        if not self._app_gate():
+            return
+        ip = self._client_ip()
+        email = str(data.get("email", "")).strip().lower()
+        if self._rate_limited("login", ip) or (email and self._rate_limited("login_email", email)):
+            return
+        try:
+            self._send(200, auth.login(data.get("email"), data.get("password")))
+        except auth.AuthError as e:
             self._send(e.code, {"error": e.message})
 
     def _app_iap_grant(self, data):
