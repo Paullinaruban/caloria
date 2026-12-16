@@ -207,6 +207,21 @@ def handle_event(payload: dict) -> None:
         expires_iso=_ms_to_iso(exp_ms),
     )
 
+    # If this Apple purchase is a Lucky-Wheel product, mark that account's pending
+    # wheel redemption as redeemed (so the wheel never appears again and can't be
+    # re-won on another device). No-op for standard products or on a lapse event.
+    if active:
+        try:
+            import wheel
+            row = _get_user(user_id)
+            if row:
+                wheel.mark_redeemed_by_product(
+                    row, event.get("product_id"),
+                    provider=_store_to_provider(event.get("store")),
+                )
+        except Exception as e:  # noqa: BLE001 — analytics/bookkeeping must not break the webhook
+            print(f"[caloria][rc] wheel.mark_redeemed_by_product failed: {e}")
+
 
 # --------------------------------------------------------------------------- #
 # REST verify (instant unlock right after purchase)

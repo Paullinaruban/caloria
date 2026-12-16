@@ -125,6 +125,14 @@ def init_db() -> None:
         _add_column(c, "users", "iap_active", "INTEGER NOT NULL DEFAULT 0")
         _add_column(c, "users", "iap_product", "TEXT")             # product identifier
         _add_column(c, "users", "iap_expires_at", "TEXT")          # ISO ts of current period end
+        # Apple originalTransactionId — stored at first grant so App Store Server
+        # Notifications V2 (renewals/cancellations/refunds/expiry) can be mapped back
+        # to this account across devices.
+        _add_column(c, "users", "iap_original_tx", "TEXT")
+        # Lucky Wheel gating: set when a user dismisses the STANDARD paywall without
+        # purchasing. The wheel is shown on a later app launch only to users who
+        # dismissed the paywall AND are still eligible (new, unsubscribed, no prize).
+        _add_column(c, "users", "paywall_dismissed_at", "TEXT")    # ISO ts of standard-paywall dismissal
         # Founding Member badge (private launch) — permanent once set. See
         # config.FOUNDING_MEMBER_EMAILS and auth.grant_founding_if_invited().
         _add_column(c, "users", "founding_member", "INTEGER NOT NULL DEFAULT 0")

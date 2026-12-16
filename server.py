@@ -17,6 +17,7 @@ from urllib.parse import urlparse, parse_qs
 import account
 import admin
 import appauth
+import appstore
 import aicost
 import auth
 import insights
@@ -230,6 +231,9 @@ class Handler(BaseHTTPRequestHandler):
         # authenticated-but-not-yet-premium user (it's what MAKES them premium),
         # so it must bypass the premium gate — the handler checks the user itself.
         "/api/revenuecat/webhook", "/api/iap/sync",
+        # App Store Server Notifications V2 — Apple POSTs {signedPayload}; the JWS is
+        # cryptographically verified (appstore.verify_notification) so no auth header.
+        "/api/appstore/notifications",
         # Caloria Club (founding members) — public by design: visitors join with
         # just an email, before they have any account. Rate-limited + deduped.
         "/api/club/join", "/api/club/answers", "/api/club/status", "/api/club/stats",
@@ -347,11 +351,8 @@ class Handler(BaseHTTPRequestHandler):
                 "price_monthly_usd": config.MONTHLY_PRICE_USD,
                 "price_yearly_usd": config.YEARLY_PRICE_USD,
                 "price_monthly_compare_usd": config.MONTHLY_COMPARE_USD,
-                # 3-month ("quarterly") plan — regular price shown on the pricing page.
-                "price_quarterly": f"${int(config.QUARTERLY_PRICE_USD)}"
-                    if float(config.QUARTERLY_PRICE_USD).is_integer()
-                    else f"${config.QUARTERLY_PRICE_USD:.2f}",
-                "price_quarterly_usd": config.QUARTERLY_PRICE_USD,
+                # Unified model: only Monthly $19.99 + Yearly $99 are offered. The
+                # 3-month ("quarterly") plan is retired and no longer advertised.
                 "trial_days": config.TRIAL_DAYS,
                 # Lucky Wheel: enabled flag + display prizes with transparent odds.
                 "wheel": wheel.public_config(),
@@ -367,10 +368,11 @@ class Handler(BaseHTTPRequestHandler):
                 "iap_enabled": config.revenuecat_ready(),
                 # Seasonal layer flags (snow / card / animations / enabled).
                 "winter_arc": config.winter_arc_public(),
-                # NOTE: the retired Starter plan is intentionally NOT advertised to
-                # the client. Standard pricing is $19.99/mo, $50/3mo, $125/yr (plus
-                # the Lucky Wheel promo discounts). Existing Starter subscribers keep
-                # access via their own plan flag (/api/me), independent of these fields.
+                # NOTE: the retired Starter and quarterly plans are intentionally NOT
+                # advertised to the client. Standard pricing is $19.99/mo and $99/yr
+                # (plus the Lucky Wheel promo first-period discounts: $12 first month,
+                # $49.99 first year). Existing legacy subscribers keep access via their
+                # own plan flag (/api/me), independent of these fields.
                 # Diagnostic: is Pillow importable in the RUNNING backend? AI Coach
                 # photo analysis needs it; if false, requirements.txt was not
                 # installed (e.g. an empty Render buildCommand). Safe to expose
@@ -744,6 +746,9 @@ class Handler(BaseHTTPRequestHandler):
             "/api/lead/resume": self._lead_resume,
             "/api/wheel/spin": self._wheel_spin,
             "/api/wheel/event": self._wheel_event,
+            "/api/wheel/status": self._wheel_status,
+            "/api/app/paywall-dismissed": self._paywall_dismissed,
+            "/api/appstore/notifications": self._appstore_notifications,
             "/api/app/verify/start": self._app_verify_start,
             "/api/app/verify/check": self._app_verify_check,
             "/api/app/register": self._app_register,
@@ -1062,6 +1067,14 @@ class Handler(BaseHTTPRequestHandler):
             keys = u.keys()
             email = u["email"] if "email" in keys else None
             user_id = u["id"] if "id" in keys else None
+            # Authenticated spin → account-bound gating (one spin per account; blocked
+            # for subscribers / already-won / already-redeemed, survives reinstall).
+            state = wheel.account_wheel_state(u)
+            if not state.get("can_spin"):
+                if state.get("reason") == "already_won" and state.get("offer"):
+                    return self._send(200, {"ok": True, **state["offer"]})
+                return self._send(403, {"error": "The Lucky Wheel isn't available for this account.",
+                                        "reason": state.get("reason")})
         try:
             offer = wheel.create_redemption(session, email=email, user_id=user_id)
         except wheel.WheelError as e:
@@ -1085,6 +1098,37 @@ class Handler(BaseHTTPRequestHandler):
             meta=data.get("meta") if isinstance(data.get("meta"), dict) else None,
         )
         self._send(200, {"ok": True})
+
+    def _wheel_status(self, data):
+        """AUTHENTICATED — account-bound Lucky Wheel gating (web + iOS). Returns
+        whether this user may spin, has already won an unredeemed prize, or is
+        blocked. Backend-authoritative so the wheel survives reinstall / another
+        device and is never shown to subscribers or already-won/redeemed accounts."""
+        u = self._require_user()
+        if not u:
+            return
+        self._send(200, wheel.account_wheel_state(u))
+
+    def _paywall_dismissed(self, data):
+        """AUTHENTICATED — record that the user dismissed the STANDARD paywall
+        without purchasing. This arms the Lucky Wheel for a later app launch. No-op
+        for users who are already subscribed."""
+        u = self._require_user()
+        if not u:
+            return
+        try:
+            import auth as _auth, datetime as _dt
+            if not (_auth.is_premium(u) or (("iap_active" in u.keys()) and u["iap_active"])):
+                now_iso = _dt.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+                with db.cursor() as c:
+                    c.execute(
+                        "UPDATE users SET paywall_dismissed_at = COALESCE(paywall_dismissed_at, ?) "
+                        "WHERE id = ?",
+                        (now_iso, u["id"]),
+                    )
+        except Exception as e:  # noqa: BLE001
+            print(f"[caloria] paywall_dismissed failed: {e}")
+        self._send(200, {"ok": True, **wheel.account_wheel_state(self._user() or u)})
 
     # ---- NATIVE iOS onboarding (verify-first) ----
     def _app_gate(self) -> bool:
@@ -1149,7 +1193,49 @@ class Handler(BaseHTTPRequestHandler):
         u = self._require_user()
         if not u:
             return
-        self._send(200, appauth.grant_premium(u))
+        # SECURE: the app sends Apple's signed transaction (StoreKit 2 JWS). We verify
+        # its signature + certificate chain (anchored to Apple Root CA G3) and claims
+        # BEFORE granting anything. An unverifiable transaction grants nothing.
+        signed = data.get("signed_transaction") or data.get("jws") or data.get("signedTransaction")
+        if not isinstance(signed, str) or not signed:
+            return self._send(400, {"error": "Missing signed transaction."})
+        try:
+            allowed = set(config.IOS_PRODUCTS.values())
+            payload = appstore.verify_signed_transaction(signed, allowed_products=allowed)
+        except appstore.AppStoreError as e:
+            print(f"[caloria][iap] verification FAILED for user {u['id']}: {e}")
+            return self._send(400, {"error": "Could not verify the App Store purchase."})
+        product = payload.get("productId")
+        res = appauth.grant_premium(u, product_id=product, expires_ms=payload.get("expiresDate"),
+                                    original_tx=payload.get("originalTransactionId"))
+        # If this is a Lucky-Wheel product, mark the account's pending wheel prize
+        # redeemed (idempotent) so the wheel never reappears / can't be re-won.
+        try:
+            wheel.mark_redeemed_by_product(auth._get_user(u["id"]), product)
+        except Exception as e:  # noqa: BLE001
+            print(f"[caloria][iap] wheel redeem bookkeeping failed: {e}")
+        self._send(200, res)
+
+    def _appstore_notifications(self, data):
+        """App Store Server Notifications V2 (PUBLIC). Apple POSTs {signedPayload};
+        we VERIFY the JWS (signature + chain pinned to Apple Root CA G3) and its nested
+        signed transaction, then apply the change (renew / cancel / refund / expire /
+        billing issue) to the matching account. Always answers 200 on a verified
+        payload so Apple does not retry; a bad signature is rejected."""
+        signed = (data or {}).get("signedPayload")
+        if not isinstance(signed, str) or not signed:
+            return self._send(400, {"error": "missing signedPayload"})
+        try:
+            decoded = appstore.verify_notification(signed)
+        except appstore.AppStoreError as e:
+            print(f"[caloria][assn] notification verification FAILED: {e}")
+            return self._send(400, {"error": "invalid notification signature"})
+        try:
+            status = appstore.handle_notification(decoded)
+            print(f"[caloria][assn] {status}")
+        except Exception as e:  # noqa: BLE001
+            print(f"[caloria][assn] handler error: {e}")
+        self._send(200, {"ok": True})
 
     # ---- scanning (gated) ----
     def _analyze(self, data):

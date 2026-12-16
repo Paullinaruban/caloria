@@ -74,8 +74,11 @@ import datetime as _dt
 # customer is actually billed ($19.99).
 MONTHLY_PRICE_USD_BASE = float(os.environ.get("MONTHLY_PRICE_USD", "19.99"))  # display; charge = STRIPE_PRICE_MONTHLY
 MONTHLY_COMPARE_USD    = float(os.environ.get("MONTHLY_COMPARE_USD", "25"))   # struck-through "was" price
-YEARLY_PRICE_USD       = float(os.environ.get("YEARLY_PRICE_USD", "125"))
-# 3-month ("quarterly") plan — regular $50 per 3 months (recurring: month ×3).
+YEARLY_PRICE_USD       = float(os.environ.get("YEARLY_PRICE_USD", "99"))
+# RETIRED: the 3-month ("quarterly") plan is discontinued (unified monetization,
+# 2026-12: only Monthly $19.99 + Yearly $99 are offered). The value is kept so any
+# legacy import still resolves, but quarterly is no longer a wheel prize or a
+# purchasable plan on either platform.
 QUARTERLY_PRICE_USD    = float(os.environ.get("QUARTERLY_PRICE_USD", "50"))
 
 
@@ -96,7 +99,7 @@ def _fmt_price(symbol, amt) -> str:
 
 # Per-USD multiplier to derive each market's MONTHLY amount from the USD price.
 _MONTHLY_FX_PER_USD = {"USD": 1.0, "EUR": 1.0, "GBP": 1.0, "THB": 35.0}
-_YEARLY_MINOR = {"USD": 12500, "THB": 437500, "EUR": 12500, "GBP": 10500}
+_YEARLY_MINOR = {"USD": 9900, "THB": 346500, "EUR": 9900, "GBP": 7900}
 # 3-month plan minor units ($50 base). USD is authoritative; others approximate for
 # Adaptive Pricing fallback (the promo is a USD offer → run with BASE_CURRENCY=USD).
 _QUARTERLY_MINOR = {"USD": 5000, "THB": 175000, "EUR": 5000, "GBP": 4200}
@@ -451,8 +454,11 @@ ADMIN_EMAILS = {
     e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "").split(",") if e.strip()
 }
 
-# No free trials. 0 disables the trial entirely (paid from day one).
-TRIAL_DAYS = int(os.environ.get("TRIAL_DAYS", "0"))
+# Standard paywall free trial. 3 = both standard plans (Monthly $19.99, Yearly $99)
+# grant a 3-day free trial to eligible NEW subscribers; 0 disables it entirely.
+# Promotional (Lucky Wheel) checkouts ALWAYS bypass the trial — the $12.99 / $49.99
+# first period is charged immediately (see billing.create_checkout grant_trial).
+TRIAL_DAYS = int(os.environ.get("TRIAL_DAYS", "3"))
 
 # Cross-account trial-abuse enforcement mode for the card-fingerprint guard.
 # DEFAULT false = LOG-ONLY: repeated card fingerprints are detected, recorded and
@@ -500,6 +506,19 @@ def founding_window_open() -> bool:
 # Server-side secret for hashing/session salting. Stable across restarts if set.
 APP_SECRET = os.environ.get("APP_SECRET", "").strip() or secrets.token_hex(32)
 
+# --- Apple StoreKit 2 verification (appstore.py) ----------------------------
+# The iOS bundle id that a signed transaction must match.
+APP_BUNDLE_ID = os.environ.get("APP_BUNDLE_ID", "com.caloriaclub.app").strip()
+# Apple Root CA G3 used to PIN the signed-transaction certificate chain. Provide the
+# PEM via env (APPLE_ROOT_CA_G3_PEM) or drop the file in the repo and point to it with
+# APPLE_ROOT_CA_G3_FILE (download: https://www.apple.com/certificateauthority/).
+# If NEITHER is set, verification fails closed and no IAP grant is issued.
+APPLE_ROOT_CA_G3_PEM  = os.environ.get("APPLE_ROOT_CA_G3_PEM", "")
+APPLE_ROOT_CA_G3_FILE = os.environ.get(
+    "APPLE_ROOT_CA_G3_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "AppleRootCA-G3.pem"),
+).strip()
+
 
 def _is_placeholder(v: str) -> bool:
     """True for obvious unset/placeholder secret values (e.g. 'sk-REPLACE...')."""
@@ -533,9 +552,10 @@ STARTER_ENABLED       = os.environ.get("STARTER_ENABLED", "false").lower() == "t
 # 3-day trial are UNTOUCHED; promotional checkouts simply bypass the trial.
 WHEEL_ENABLED = os.environ.get("WHEEL_ENABLED", "true").lower() == "true"
 
-# Win-weights (odds of each prize). Priority: yearly > quarterly > monthly. Secure
-# weighted selection on the BACKEND — never a frontend RNG, never equal odds.
-# These are the odds of WINNING each prize, distinct from the per-plan discount %.
+# Win-weights (odds of each prize). TWO outcomes only (unified model): monthly 70%,
+# yearly 30%. Secure weighted selection on the BACKEND — never a frontend RNG,
+# never equal odds. These are the odds of WINNING each prize, distinct from the
+# per-plan discount. (quarterly is retired → weight 0 and dropped from the order.)
 def _wheel_weight(prize: str, default: int) -> int:
     try:
         return max(0, int(os.environ.get(f"WHEEL_WEIGHT_{prize.upper()}", default)))
@@ -543,75 +563,90 @@ def _wheel_weight(prize: str, default: int) -> int:
         return default
 
 WHEEL_WEIGHTS = {
-    "yearly":    _wheel_weight("yearly", 60),
-    "quarterly": _wheel_weight("quarterly", 25),
-    "monthly":   _wheel_weight("monthly", 15),
+    "monthly":   _wheel_weight("monthly", 70),
+    "yearly":    _wheel_weight("yearly", 30),
 }
-# Prize display order on the wheel + priority order (highest odds first).
-WHEEL_PRIZE_ORDER = ("yearly", "quarterly", "monthly")
+# Prize display order on the wheel + priority order. Only the two live prizes.
+WHEEL_PRIZE_ORDER = ("yearly", "monthly")
 
 # A won offer is valid for this many hours before it expires (re-validated on the
-# backend at checkout).
-WHEEL_OFFER_TTL_HOURS = int(os.environ.get("WHEEL_OFFER_TTL_HOURS", "24"))
+# backend at checkout). 0 = NEVER expires — the won prize is preserved on the
+# account permanently until it is redeemed (unified-model requirement).
+WHEEL_OFFER_TTL_HOURS = int(os.environ.get("WHEEL_OFFER_TTL_HOURS", "0"))
 
 # Promo discounts (first billing period only) applied as Stripe `duration: once`
 # coupons, auto-minted from these settings and cached per key-mode in the kv table.
-#   • Yearly  : 60% off  → $125 → $50 first year
-#   • Quarterly: 50% off → $50  → $25 first 3 months
-#   • Monthly : $7.99 off (amount_off, USD) → $19.99 → exactly $12 first month
-PROMO_YEARLY_PERCENT_OFF      = int(os.environ.get("PROMO_YEARLY_PERCENT_OFF", "60"))
-PROMO_QUARTERLY_PERCENT_OFF   = int(os.environ.get("PROMO_QUARTERLY_PERCENT_OFF", "50"))
-PROMO_MONTHLY_AMOUNT_OFF_CENTS = int(os.environ.get("PROMO_MONTHLY_AMOUNT_OFF_CENTS", "799"))
+# Unified model — both use fixed USD amount_off so the first charge is EXACT:
+#   • Monthly : $7.00 off → $19.99 → exactly $12.99 first month
+#   • Yearly  : $49.01 off → $99.00 → exactly $49.99 first year
+# (amount_off is currency-pinned to USD, so run with BASE_CURRENCY=USD.)
+PROMO_MONTHLY_AMOUNT_OFF_CENTS = int(os.environ.get("PROMO_MONTHLY_AMOUNT_OFF_CENTS", "700"))
+PROMO_YEARLY_AMOUNT_OFF_CENTS  = int(os.environ.get("PROMO_YEARLY_AMOUNT_OFF_CENTS", "4901"))
 
 # Explicit Stripe Coupon ids (recommended for production). If you created the three
 # `duration: once` coupons by hand in the Stripe Dashboard, paste their ids here and
 # the backend uses THEM — it will NOT auto-create its own (no duplicates). Leave a
 # value blank to have the backend auto-mint that coupon from the PROMO_* settings
-# above. The coupon's discount must match the plan: yearly 60% off, quarterly 50%
-# off, monthly $7.99 USD amount_off. (The monthly amount_off coupon MUST be in USD
-# so it applies to the $19.99 USD price and yields exactly $12.)
+# above. The coupon's discount must match the plan: monthly $7.99 USD amount_off
+# ($19.99 → $12), yearly $49.01 USD amount_off ($99 → $49.99). Both MUST be in USD.
 STRIPE_COUPON_YEARLY    = os.environ.get("STRIPE_COUPON_YEARLY", "").strip()
-STRIPE_COUPON_QUARTERLY = os.environ.get("STRIPE_COUPON_QUARTERLY", "").strip()
 STRIPE_COUPON_MONTHLY   = os.environ.get("STRIPE_COUPON_MONTHLY", "").strip()
 
 
 def explicit_coupon_id(prize: str) -> str:
     """Return a hand-configured Stripe Coupon id for a wheel prize, or '' to let the
-    backend auto-mint one. Lets you wire the three coupons you created manually in
-    Stripe to the app instead of having it create duplicates."""
+    backend auto-mint one. Lets you wire the coupons you created manually in Stripe
+    to the app instead of having it create duplicates."""
     return {
-        "yearly":    STRIPE_COUPON_YEARLY,
-        "quarterly": STRIPE_COUPON_QUARTERLY,
-        "monthly":   STRIPE_COUPON_MONTHLY,
+        "yearly":  STRIPE_COUPON_YEARLY,
+        "monthly": STRIPE_COUPON_MONTHLY,
     }.get((prize or "").lower(), "")
+
+
+# Apple StoreKit / RevenueCat product ids per wheel prize (iOS redeems the won
+# prize through In-App Purchase, NOT a Stripe coupon). Each wheel product carries
+# its OWN introductory offer in App Store Connect (monthly: $12.99 pay-up-front 1 mo;
+# yearly: $49.99 pay-up-front 1 yr) and renews at the standard price. Standard
+# (non-wheel) products below grant the 3-day free trial instead.
+IOS_PRODUCTS = {
+    "standard_monthly": "com.caloriaclub.app.premium.monthly",
+    "standard_yearly":  "com.caloriaclub.app.premium.yearly",
+    "wheel_monthly":    "com.caloriaclub.app.premium.monthly.wheel",
+    "wheel_yearly":     "com.caloriaclub.app.premium.yearly.wheel",
+}
+WHEEL_IOS_PRODUCT = {
+    "monthly": IOS_PRODUCTS["wheel_monthly"],
+    "yearly":  IOS_PRODUCTS["wheel_yearly"],
+}
+
+
+def wheel_ios_product(prize: str) -> str:
+    """Apple product id to present/redeem for a won wheel prize, or '' if none."""
+    return WHEEL_IOS_PRODUCT.get((prize or "").lower(), "")
 
 
 def wheel_prize_config(prize: str) -> dict:
     """Regular + promotional USD prices and the coupon spec for a wheel prize.
     Prices are in whole-USD-cents; the coupon is applied once at checkout so the
-    FIRST invoice is discounted and every renewal bills the regular amount."""
+    FIRST invoice is discounted and every renewal bills the regular amount. Both
+    live prizes use a fixed USD amount_off so the first charge is exact."""
     prize = (prize or "").lower()
     if prize == "yearly":
         regular = int(round(YEARLY_PRICE_USD * 100))
-        off = PROMO_YEARLY_PERCENT_OFF
+        off = PROMO_YEARLY_AMOUNT_OFF_CENTS
         return {"prize": "yearly", "interval": "yearly",
                 "regular_cents": regular,
-                "promo_cents": int(round(regular * (100 - off) / 100)),
-                "coupon": {"percent_off": off}}
-    if prize == "quarterly":
-        regular = int(round(QUARTERLY_PRICE_USD * 100))
-        off = PROMO_QUARTERLY_PERCENT_OFF
-        return {"prize": "quarterly", "interval": "quarterly",
-                "regular_cents": regular,
-                "promo_cents": int(round(regular * (100 - off) / 100)),
-                "coupon": {"percent_off": off}}
+                "promo_cents": max(0, regular - off),
+                "coupon": {"amount_off": off, "currency": "usd"},
+                "ios_product": wheel_ios_product("yearly")}
     if prize == "monthly":
         regular = int(round(MONTHLY_PRICE_USD_BASE * 100))
         off = PROMO_MONTHLY_AMOUNT_OFF_CENTS
         return {"prize": "monthly", "interval": "monthly",
                 "regular_cents": regular,
                 "promo_cents": max(0, regular - off),
-                "coupon": {"amount_off": off, "currency": "usd"}}
+                "coupon": {"amount_off": off, "currency": "usd"},
+                "ios_product": wheel_ios_product("monthly")}
     raise ValueError(f"unknown wheel prize: {prize!r}")
 
 
