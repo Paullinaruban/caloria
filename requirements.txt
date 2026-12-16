@@ -7,3 +7,9 @@
 # "Image processing is unavailable right now." Pillow ships prebuilt manylinux
 # wheels for CPython 3.11 (Render's PYTHON_VERSION), so no compilation is needed.
 Pillow==11.3.0
+
+# Apple StoreKit 2 signed-transaction (JWS) verification in appstore.py — ES256
+# signature + x5c certificate-chain validation anchored to Apple Root CA G3, so the
+# backend cryptographically verifies an iOS purchase before granting Premium. Ships
+# prebuilt manylinux wheels (no compilation), like Pillow.
+cryptography==43.0.3

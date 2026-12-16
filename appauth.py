@@ -183,17 +183,30 @@ def register(email, password, name="", profile=None):
 # --------------------------------------------------------------------------- #
 # 4) grant premium after an Apple purchase
 # --------------------------------------------------------------------------- #
-def grant_premium(user):
-    """Mark the user premium after a StoreKit-verified purchase.
-
-    PRODUCTION NOTE: for a hardened setup, back this with server-side Apple
-    receipt validation, or (recommended) the RevenueCat webhook already wired in
-    revenuecat.py — the native app calls Purchases.logIn(user.id) so the webhook
-    attributes the purchase to this account. This endpoint is the simple path."""
+def grant_premium(user, *, product_id=None, expires_ms=None, original_tx=None):
+    """Mark the user premium after a StoreKit purchase that has ALREADY been
+    cryptographically verified by appstore.verify_signed_transaction() in the caller
+    (server._app_iap_grant). Records the verified product id, current-period expiry,
+    and Apple originalTransactionId (so server notifications map back to this account).
+    Callers MUST NOT invoke this without a verified transaction."""
+    import datetime
+    expires_iso = None
+    if expires_ms:
+        try:
+            expires_iso = datetime.datetime.utcfromtimestamp(int(expires_ms) / 1000.0)\
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (TypeError, ValueError, OverflowError):
+            expires_iso = None
     with db.cursor() as c:
         c.execute(
             "UPDATE users SET plan='premium', subscription_status='active', "
-            "iap_active=1, iap_provider='app_store' WHERE id=?",
-            (user["id"],),
+            "iap_active=1, iap_provider='app_store', "
+            "iap_product=COALESCE(?, iap_product), "
+            "iap_expires_at=COALESCE(?, iap_expires_at), "
+            "iap_original_tx=COALESCE(?, iap_original_tx), "
+            "subscribed_at=COALESCE(subscribed_at, ?) WHERE id=?",
+            (product_id, expires_iso, original_tx,
+             datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+             user["id"]),
         )
     return {"ok": True, "user": auth._public_user(auth._get_user(user["id"]))}

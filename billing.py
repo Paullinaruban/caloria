@@ -157,19 +157,27 @@ def _ensure_coupon(prize: str) -> str:
     if explicit:
         return explicit
     mode = _key_mode()
-    ckey = f"stripe_coupon_{prize}_{mode}"
+    # 2) No explicit id → auto-mint one from the PROMO_* settings. The cache key is
+    # scoped by a SIGNATURE of the discount, so changing the discount (e.g. monthly
+    # $7.99→$7.00 off, or yearly 60%→$49.01 off) always mints a FRESH coupon instead
+    # of returning a stale cached one — and the old coupon is left untouched so any
+    # existing redemption bound to it keeps working.
+    spec = config.wheel_prize_config(prize)["coupon"]
+    if "percent_off" in spec:
+        sig = f"pct{spec['percent_off']}"
+    else:
+        sig = f"amt{spec['amount_off']}{spec.get('currency', 'usd')}"
+    ckey = f"stripe_coupon_{prize}_{sig}_{mode}"
     cached = db.kv_get(ckey)
     if cached:
         return cached
-    # 2) No explicit id → auto-mint one from the PROMO_* settings (legacy behavior).
-    spec = config.wheel_prize_config(prize)["coupon"]
     params = {"duration": "once", "name": f"Caloria {prize} promo"}
     if "percent_off" in spec:
         params["percent_off"] = spec["percent_off"]
     else:
         params["amount_off"] = spec["amount_off"]
         params["currency"] = spec.get("currency", "usd")
-    coupon = _stripe("coupons", params, idempotency_key=f"coupon_{prize}_{mode}")
+    coupon = _stripe("coupons", params, idempotency_key=f"coupon_{prize}_{sig}_{mode}")
     db.kv_set(ckey, coupon["id"])
     return coupon["id"]
 

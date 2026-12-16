@@ -55,14 +55,19 @@ def _now_iso() -> str:
     return _now().strftime(_TS_FMT)
 
 
-def _ttl_expiry() -> str:
-    return (_now() + datetime.timedelta(hours=max(1, config.WHEEL_OFFER_TTL_HOURS))).strftime(_TS_FMT)
+def _ttl_expiry():
+    """Expiry timestamp for a new offer, or None when the offer never expires.
+    WHEEL_OFFER_TTL_HOURS <= 0 → permanent (preserved on the account until
+    redeemed), stored as a NULL/empty expires_at."""
+    if config.WHEEL_OFFER_TTL_HOURS <= 0:
+        return None
+    return (_now() + datetime.timedelta(hours=config.WHEEL_OFFER_TTL_HOURS)).strftime(_TS_FMT)
 
 
 def _is_expired(row) -> bool:
     exp = row["expires_at"] if row else None
     if not exp:
-        return False
+        return False  # no expiry set → permanent offer, never expires
     try:
         return _now() > datetime.datetime.strptime(str(exp)[:19], _TS_FMT)
     except (ValueError, TypeError):
@@ -120,12 +125,11 @@ def prize_offer(prize: str) -> dict:
     """Display-ready offer for a prize: promo/regular prices + renewal terms."""
     cfg = config.wheel_prize_config(prize)
     interval = cfg["interval"]
-    label = {"yearly": "year", "quarterly": "3 months", "monthly": "month"}[interval]
+    label = {"yearly": "year", "monthly": "month"}[interval]
     regular = _usd(cfg["regular_cents"])
     promo = _usd(cfg["promo_cents"])
     renewal = {
         "yearly":    f"Then {regular}/year. Auto-renews yearly. Cancel anytime.",
-        "quarterly": f"Then {regular} every 3 months. Auto-renews quarterly. Cancel anytime.",
         "monthly":   f"Then {regular}/month from month 2. Auto-renews monthly. Cancel anytime.",
     }[interval]
     return {
@@ -137,7 +141,8 @@ def prize_offer(prize: str) -> dict:
         "promo_cents": cfg["promo_cents"],
         "regular_cents": cfg["regular_cents"],
         "renewal_terms": renewal,
-        "has_trial": False,  # promotional checkouts never include a free trial
+        "has_trial": False,          # promotional checkouts never include a free trial
+        "ios_product": cfg.get("ios_product", ""),  # Apple IAP product for this prize
     }
 
 
@@ -264,6 +269,53 @@ def already_redeemed(user) -> bool:
     return bool(r)
 
 
+def _pending_for_user(user) -> dict | None:
+    """This account's existing pending (won, not-yet-redeemed) wheel offer, if any."""
+    uid = _ug(user, "id")
+    email = _norm_email(_ug(user, "email"))
+    with db.cursor() as c:
+        rows = c.execute(
+            "SELECT * FROM promo_redemptions WHERE status = 'pending' AND ("
+            "(user_id IS NOT NULL AND user_id = ?) OR (email IS NOT NULL AND email = ?)"
+            ") ORDER BY created_at DESC",
+            (uid, email),
+        ).fetchall()
+    for r in rows:
+        d = _row_to_dict(r)
+        if not _is_expired(d):
+            return d
+    return None
+
+
+def account_wheel_state(user) -> dict:
+    """Authoritative, account-bound gating for the Lucky Wheel (shared by web + iOS).
+    Decides whether this logged-in account may spin, has already won an unredeemed
+    prize, or is blocked — so the wheel survives reinstall / another device and is
+    never shown to subscribers or users who already won/redeemed.
+
+    Returns: {can_spin: bool, reason: str, offer?: dict}.
+    Reasons: 'ok' | 'disabled' | 'subscribed' | 'redeemed' | 'already_won'
+             | 'paywall_not_dismissed' | 'not_new_customer'."""
+    import auth
+    if not config.wheel_ready():
+        return {"can_spin": False, "reason": "disabled"}
+    if auth.is_premium(user) or _ug(user, "iap_active"):
+        return {"can_spin": False, "reason": "subscribed"}
+    if already_redeemed(user):
+        return {"can_spin": False, "reason": "redeemed"}
+    existing = _pending_for_user(user)
+    if existing:
+        # Already spun once → never re-spin; surface the won offer to redeem.
+        return {"can_spin": False, "reason": "already_won", "offer": _offer_payload(existing)}
+    if not _account_promo_eligible(user):
+        return {"can_spin": False, "reason": "not_new_customer"}
+    if not _ug(user, "paywall_dismissed_at"):
+        # The wheel is a RETENTION offer: only after the standard paywall is seen
+        # and dismissed without purchase.
+        return {"can_spin": False, "reason": "paywall_not_dismissed"}
+    return {"can_spin": True, "reason": "ok"}
+
+
 def validate_redemption(redemption_id, user) -> dict:
     """Re-validate a won offer at CHECKOUT and bind it to the account. Raises
     WheelError if it can't be applied. Returns the checkout promo descriptor
@@ -330,6 +382,41 @@ def mark_redeemed(redemption_id, user_id=None, customer=None, subscription=None,
         changed = cur.rowcount > 0
     if changed:
         log_event("subscription_activated", redemption_id=redemption_id)
+    return changed
+
+
+def _prize_for_ios_product(product_id: str) -> str | None:
+    """Reverse-map an Apple IAP product id → wheel prize ('monthly'/'yearly'), or
+    None if the product is not a wheel product."""
+    if not product_id:
+        return None
+    for prize, pid in config.WHEEL_IOS_PRODUCT.items():
+        if pid == product_id:
+            return prize
+    return None
+
+
+def mark_redeemed_by_product(user, product_id, *, provider="app_store") -> bool:
+    """Called from the RevenueCat webhook when an Apple IAP completes. If the
+    purchased product is a WHEEL product, mark this account's pending wheel
+    redemption for that prize as redeemed (idempotent). No-op for standard
+    products. Binds to the account so reinstall / another device can't re-win."""
+    prize = _prize_for_ios_product(product_id)
+    if not prize:
+        return False
+    uid = _ug(user, "id")
+    email = _norm_email(_ug(user, "email"))
+    with db.cursor() as c:
+        cur = c.execute(
+            "UPDATE promo_redemptions SET status = 'redeemed', redeemed_at = ?, "
+            "coupon_id = COALESCE(coupon_id, ?) "
+            "WHERE prize = ? AND status = 'pending' AND ("
+            "(user_id IS NOT NULL AND user_id = ?) OR (email IS NOT NULL AND email = ?))",
+            (_now_iso(), f"ios:{product_id}", prize, uid, email),
+        )
+        changed = cur.rowcount > 0
+    if changed:
+        log_event("subscription_activated", prize=prize, meta={"provider": provider, "product": product_id})
     return changed
 
 
