@@ -609,10 +609,10 @@ def explicit_coupon_id(prize: str) -> str:
 # yearly: $49.99 pay-up-front 1 yr) and renews at the standard price. Standard
 # (non-wheel) products below grant the 3-day free trial instead.
 IOS_PRODUCTS = {
-    "standard_monthly": "com.caloriaclub.app.premium.monthly",
-    "standard_yearly":  "com.caloriaclub.app.premium.yearly",
-    "wheel_monthly":    "com.caloriaclub.app.premium.monthly.wheel",
-    "wheel_yearly":     "com.caloriaclub.app.premium.yearly.wheel",
+    "standard_monthly": "com.caloriaclub.premium.monthly",
+    "standard_yearly":  "com.caloriaclub.premium.yearly",
+    "wheel_monthly":    "com.caloriaclub.premium.monthlywheel",
+    "wheel_yearly":     "com.caloriaclub.premium.yearlywheel",
 }
 WHEEL_IOS_PRODUCT = {
     "monthly": IOS_PRODUCTS["wheel_monthly"],
