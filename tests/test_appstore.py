@@ -97,7 +97,7 @@ def test(desc):
 
 (ROOT, ROOT_KEY), (INTER, INTER_KEY), (LEAF, LEAF_KEY) = build_chain()
 GOOD_PAYLOAD = {"bundleId": "com.caloriaclub.app",
-                "productId": "com.caloriaclub.app.premium.yearly.wheel",
+                "productId": "com.caloriaclub.premium.yearlywheel",
                 "expiresDate": 9999999999000}
 ALLOWED = set(config.IOS_PRODUCTS.values())
 
@@ -114,7 +114,7 @@ def _():
 def _():
     jws = make_jws(LEAF, LEAF_KEY, INTER, ROOT, GOOD_PAYLOAD)
     h, p, s = jws.split(".")
-    bad = json.dumps({**GOOD_PAYLOAD, "productId": "com.caloriaclub.app.premium.monthly"},
+    bad = json.dumps({**GOOD_PAYLOAD, "productId": "com.caloriaclub.premium.monthly"},
                      separators=(",", ":")).encode()
     tampered = h + "." + _b64url(bad) + "." + s
     try:

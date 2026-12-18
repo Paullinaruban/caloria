@@ -153,11 +153,11 @@ def _():
     m = config.wheel_prize_config("monthly")
     assert m["regular_cents"] == 1999 and m["promo_cents"] == 1299, m
     assert m["coupon"] == {"amount_off": 700, "currency": "usd"}, m
-    assert m["ios_product"] == "com.caloriaclub.app.premium.monthly.wheel", m
+    assert m["ios_product"] == "com.caloriaclub.premium.monthlywheel", m
     y = config.wheel_prize_config("yearly")
     assert y["regular_cents"] == 9900 and y["promo_cents"] == 4999, y
     assert y["coupon"] == {"amount_off": 4901, "currency": "usd"}, y
-    assert y["ios_product"] == "com.caloriaclub.app.premium.yearly.wheel", y
+    assert y["ios_product"] == "com.caloriaclub.premium.yearlywheel", y
     try:
         config.wheel_prize_config("quarterly"); assert False, "quarterly must raise"
     except ValueError:
@@ -238,10 +238,10 @@ def _():
     force_prize("monthly")
     off = wheel.create_redemption(wheel.new_session(), user_id=uid, email=u["email"])
     # A STANDARD product must NOT redeem the wheel prize.
-    assert wheel.mark_redeemed_by_product(u, "com.caloriaclub.app.premium.monthly") is False
+    assert wheel.mark_redeemed_by_product(u, "com.caloriaclub.premium.monthly") is False
     assert wheel.get_redemption(off["redemption_id"])["status"] == "pending"
     # The matching WHEEL product redeems it.
-    assert wheel.mark_redeemed_by_product(u, "com.caloriaclub.app.premium.monthly.wheel") is True
+    assert wheel.mark_redeemed_by_product(u, "com.caloriaclub.premium.monthlywheel") is True
     assert wheel.get_redemption(off["redemption_id"])["status"] == "redeemed"
 
 
