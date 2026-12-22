@@ -1801,7 +1801,11 @@ class Handler(BaseHTTPRequestHandler):
         u = self._require_user()
         if not u:
             return
-        self._send(200, community.toggle_like(u["id"], int(data.get("post_id", 0))))
+        try:
+            res = community.toggle_like(u["id"], int(data.get("post_id", 0)))
+        except community.CommunityError as e:
+            return self._send(e.code, {"error": e.message})
+        self._send(200, res)
 
     def _community_comment(self, data):
         u = self._require_user()

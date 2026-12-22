@@ -303,6 +303,7 @@ def feed(viewer_id: int, ptype=None, author_id=None, limit=60) -> list:
 
 def toggle_like(uid: int, post_id: int) -> dict:
     _ensure()
+    _assert_can_interact(uid, post_id)  # block enforcement (both directions)
     with db.cursor() as c:
         ex = c.execute("SELECT 1 FROM post_likes WHERE post_id=? AND user_id=?", (post_id, uid)).fetchone()
         if ex:
@@ -318,6 +319,7 @@ def toggle_like(uid: int, post_id: int) -> dict:
 def add_comment(uid: int, post_id: int, text: str) -> None:
     _ensure()
     _assert_can_participate(uid)
+    _assert_can_interact(uid, post_id)  # block enforcement (both directions)
     t = str(text or "").strip()[:400]
     if not t:
         return
@@ -352,6 +354,17 @@ def _author_of(content_type: str, content_id) -> int | None:
         else:
             return None
     return r["user_id"] if r else None
+
+
+def _assert_can_interact(uid: int, post_id: int) -> None:
+    """Server-side block enforcement for interactions. A member cannot like or
+    comment on a post whose author has blocked them — or whom they have blocked
+    (checked both directions via _blocked_ids). Raises CommunityError(403).
+    This backs up the feed/comment visibility filtering so a blocked user cannot
+    reach the author through a direct API call either."""
+    author = _author_of("post", post_id)
+    if author is not None and int(author) != int(uid) and author in _blocked_ids(uid):
+        raise CommunityError("You can no longer interact with this member.", 403)
 
 
 def report_content(reporter_id: int, content_type: str, content_id=None,

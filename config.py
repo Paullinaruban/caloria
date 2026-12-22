@@ -39,6 +39,12 @@ OPENAI_TEXT_MODEL = os.environ.get("OPENAI_TEXT_MODEL", "gpt-4o-mini").strip()
 OPENAI_IMAGE_MODEL = os.environ.get("OPENAI_IMAGE_MODEL", "dall-e-3").strip()
 OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").strip()
 ENABLE_MEAL_IMAGES = os.environ.get("ENABLE_MEAL_IMAGES", "false").lower() == "true"
+# Community content moderation: when the OpenAI Moderation API is unreachable,
+# fail-closed (reject/hold the post or comment) instead of fail-open (publish and
+# log). Set MODERATION_FAIL_CLOSED=true in production so an outage can never
+# silently let unmoderated content through. Default false keeps publishing working
+# when moderation is operational and avoids a hard outage blocking the community.
+MODERATION_FAIL_CLOSED = os.environ.get("MODERATION_FAIL_CLOSED", "false").lower() == "true"
 
 # --- Nutrition: USDA FoodData Central ---
 USDA_API_KEY = os.environ.get("USDA_FDC_API_KEY", "DEMO_KEY").strip()

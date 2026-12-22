@@ -19,6 +19,7 @@ os.environ.setdefault("STRIPE_SECRET_KEY", "sk_test_dummy")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import db          # noqa: E402
+import config      # noqa: E402
 import auth        # noqa: E402
 import community   # noqa: E402
 import admin       # noqa: E402
@@ -187,6 +188,65 @@ def _():
         assert e.code == 403
     data = admin.list_reports()
     assert "counts" in data and isinstance(data["reports"], list)
+
+
+@test("11 block prevents COMMENTING both directions; unrelated user can comment")
+def _():
+    a = make_user(); b = make_user(); c_ = make_user()
+    pa = community.create_post(a, "win", "A's post")
+    community.block_user(a, b)              # A blocks B
+    # B cannot comment on A's post (A blocked B)
+    try:
+        community.add_comment(b, pa, "let me in"); assert False, "blocked B must not comment on A"
+    except community.CommunityError as e:
+        assert e.code == 403, e
+    # And the reverse direction: A cannot comment on B's post either (bidirectional)
+    pb = community.create_post(b, "win", "B's post")
+    try:
+        community.add_comment(a, pb, "hi"); assert False, "A must not comment on B (bidirectional)"
+    except community.CommunityError as e:
+        assert e.code == 403, e
+    # An unrelated member can still comment (no regression)
+    community.add_comment(c_, pa, "nice work!")
+    assert any("nice work" in cm["text"] for cm in community.comments(pa, viewer_id=c_))
+
+
+@test("12 block prevents LIKING both directions; unrelated user can like")
+def _():
+    a = make_user(); b = make_user(); c_ = make_user()
+    pa = community.create_post(a, "win", "A's likeable post")
+    community.block_user(b, a)              # B blocks A (reverse ownership of the block)
+    # A cannot like B-blocked relationship → A likes A's own? use B's post:
+    pb = community.create_post(b, "win", "B's post")
+    try:
+        community.toggle_like(a, pb); assert False, "A must not like B after block"
+    except community.CommunityError as e:
+        assert e.code == 403, e
+    # B cannot like A's post (bidirectional)
+    try:
+        community.toggle_like(b, pa); assert False, "B must not like A (bidirectional)"
+    except community.CommunityError as e:
+        assert e.code == 403, e
+    # Unrelated member can like (no regression)
+    r = community.toggle_like(c_, pa)
+    assert r["liked"] is True and r["likes"] == 1, r
+
+
+@test("13 moderation FAIL-CLOSED rejects when API is unavailable; fail-open allows")
+def _():
+    saved_key = config.OPENAI_API_KEY
+    saved_flag = getattr(config, "MODERATION_FAIL_CLOSED", False)
+    try:
+        config.OPENAI_API_KEY = ""          # force the 'unconfigured/unavailable' path
+        config.MODERATION_FAIL_CLOSED = True
+        r = moderation.check_text("a perfectly benign sentence")
+        assert r["allowed"] is False, ("fail-closed must reject when moderation unavailable", r)
+        config.MODERATION_FAIL_CLOSED = False
+        r2 = moderation.check_text("a perfectly benign sentence")
+        assert r2["allowed"] is True, ("fail-open must allow when operational-but-unconfigured", r2)
+    finally:
+        config.OPENAI_API_KEY = saved_key
+        config.MODERATION_FAIL_CLOSED = saved_flag
 
 
 if __name__ == "__main__":
