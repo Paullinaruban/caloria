@@ -57,6 +57,18 @@ def delete_account(user_id: int, *, cancel_billing: bool = True) -> None:
         c.execute("DELETE FROM follows WHERE follower_id = ? OR followee_id = ?",
                   (user_id, user_id))
         c.execute("DELETE FROM member_profiles WHERE user_id = ?", (user_id,))
+        # Moderation data tied to this user: the reports they filed and the blocks
+        # they set or received are personal to them and go with the account. Reports
+        # ABOUT their (now-deleted) content are removed too, since that content no
+        # longer exists. The moderation_actions audit log is deliberately retained
+        # (administrative record of actions taken), keyed only by the numeric id.
+        for tbl, cols in (("content_reports", ("reporter_id", "reported_user_id")),
+                          ("user_blocks", ("blocker_id", "blocked_id"))):
+            try:
+                where = " OR ".join(f"{col} = ?" for col in cols)
+                c.execute(f"DELETE FROM {tbl} WHERE {where}", tuple([user_id] * len(cols)))
+            except Exception:  # noqa: BLE001 — table may not exist yet on a fresh DB
+                pass
         # Personal data: meals/progress, coaching, usage, limits, tokens, billing log.
         c.execute("DELETE FROM meals WHERE user_id = ?", (user_id,))
         c.execute("DELETE FROM coach_messages WHERE user_id = ?", (user_id,))
