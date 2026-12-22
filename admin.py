@@ -558,3 +558,122 @@ def business_overview() -> dict:
         ],
         "approaching_limit": d["approaching_limit"],
     }
+
+
+# ---------------- UGC reports & moderation actions (Guideline 1.2) ----------------
+def _content_preview(c, ctype, cid) -> str:
+    if ctype == "post" and cid:
+        r = c.execute("SELECT text, image FROM posts WHERE id=?", (cid,)).fetchone()
+        if not r:
+            return "[deleted]"
+        return (r["text"] or "") + (" [image]" if r["image"] else "")
+    if ctype == "comment" and cid:
+        r = c.execute("SELECT text FROM post_comments WHERE id=?", (cid,)).fetchone()
+        return r["text"] if r else "[deleted]"
+    return ""
+
+
+def report_counts() -> dict:
+    out = {"pending": 0, "reviewing": 0, "resolved": 0, "dismissed": 0}
+    with db.cursor() as c:
+        have = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "content_reports" not in have:
+            return out
+        for r in c.execute("SELECT status, COUNT(*) n FROM content_reports GROUP BY status"):
+            out[r["status"]] = r["n"]
+    return out
+
+
+def list_reports(status: str = "", limit: int = 200) -> dict:
+    """All UGC reports (optionally filtered by status) with reporter/reported info
+    and a short content preview. Admin-gated in server.py."""
+    limit = max(1, min(int(limit or 200), 500))
+    with db.cursor() as c:
+        have = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "content_reports" not in have:
+            return {"reports": [], "counts": report_counts()}
+        q = ("SELECT r.*, ru.email AS reporter_email, "
+             "tu.email AS reported_email, tu.name AS reported_name, "
+             "tu.community_banned, tu.community_suspended_until, tu.community_warnings "
+             "FROM content_reports r "
+             "LEFT JOIN users ru ON ru.id=r.reporter_id "
+             "LEFT JOIN users tu ON tu.id=r.reported_user_id WHERE 1=1")
+        args = []
+        if status:
+            q += " AND r.status=?"; args.append(status)
+        q += " ORDER BY (r.status='pending') DESC, r.id DESC LIMIT ?"; args.append(limit)
+        rows = [dict(r) for r in c.execute(q, tuple(args)).fetchall()]
+        for r in rows:
+            r["content_preview"] = _content_preview(c, r["content_type"], r["content_id"])
+    return {"reports": rows, "counts": report_counts()}
+
+
+def moderation_audit(limit: int = 200) -> list:
+    limit = max(1, min(int(limit or 200), 500))
+    with db.cursor() as c:
+        have = {r["name"] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "moderation_actions" not in have:
+            return []
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM moderation_actions ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+
+
+def report_action(admin_row, report_id: int, action: str, note: str = "",
+                  suspend_days: int = 7) -> dict:
+    """Apply a moderation decision to a report and write an audit-log entry.
+    action: remove_content | dismiss | reviewing | warn | suspend | ban | unban."""
+    import community  # lazy to avoid import cycle
+    action = (action or "").strip()
+    admin_id = admin_row["id"]
+    admin_email = admin_row["email"]
+    community._ensure()
+    with db.cursor() as c:
+        rep = c.execute("SELECT * FROM content_reports WHERE id=?", (report_id,)).fetchone()
+        if not rep:
+            raise ValueError("Report not found.")
+        rep = dict(rep)
+    target = rep["reported_user_id"]
+    ctype, cid = rep["content_type"], rep["content_id"]
+    now = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if action == "remove_content":
+        if ctype == "post" and cid:
+            community.delete_post(cid)
+        elif ctype == "comment" and cid:
+            with db.cursor() as c:
+                c.execute("DELETE FROM post_comments WHERE id=?", (cid,))
+        new_status = "resolved"
+    elif action == "dismiss":
+        new_status = "dismissed"
+    elif action == "reviewing":
+        new_status = "reviewing"
+    elif action == "warn":
+        with db.cursor() as c:
+            c.execute("UPDATE users SET community_warnings=COALESCE(community_warnings,0)+1 WHERE id=?", (target,))
+        new_status = "resolved"
+    elif action == "suspend":
+        until = (datetime.datetime.utcnow() + datetime.timedelta(days=max(1, int(suspend_days or 7)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with db.cursor() as c:
+            c.execute("UPDATE users SET community_suspended_until=? WHERE id=?", (until, target))
+        new_status = "resolved"
+    elif action == "ban":
+        with db.cursor() as c:
+            c.execute("UPDATE users SET community_banned=1 WHERE id=?", (target,))
+        new_status = "resolved"
+    elif action == "unban":
+        with db.cursor() as c:
+            c.execute("UPDATE users SET community_banned=0, community_suspended_until=NULL WHERE id=?", (target,))
+        new_status = "resolved"
+    else:
+        raise ValueError("Unknown moderation action.")
+
+    with db.cursor() as c:
+        if action != "reviewing":
+            c.execute("UPDATE content_reports SET status=?, resolved_at=?, resolved_by=?, resolution=? WHERE id=?",
+                      (new_status, now, admin_id, action, report_id))
+        else:
+            c.execute("UPDATE content_reports SET status=? WHERE id=?", (new_status, report_id))
+        c.execute("INSERT INTO moderation_actions (admin_id, admin_email, action, target_user_id, "
+                  "content_type, content_id, report_id, note) VALUES (?,?,?,?,?,?,?,?)",
+                  (admin_id, admin_email, action, target, ctype, cid, report_id, str(note or "")[:500]))
+    return {"ok": True, "status": new_status}

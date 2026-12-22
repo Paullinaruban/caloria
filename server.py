@@ -529,6 +529,15 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_admin():
                 return
             return self._send(200, admin.community_moderation())
+        if path == "/api/admin/reports":
+            if not self._require_admin():
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            return self._send(200, admin.list_reports(status=(qs.get("status") or [""])[0]))
+        if path == "/api/admin/moderation-audit":
+            if not self._require_admin():
+                return
+            return self._send(200, {"audit": admin.moderation_audit()})
         if path == "/api/admin/leads":
             # Leads & conversion analytics: funnel counts + searchable lead records.
             if not self._require_admin():
@@ -662,7 +671,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             qs = parse_qs(urlparse(self.path).query)
             pid = (qs.get("post_id") or [None])[0]
-            return self._send(200, {"comments": community.comments(int(pid)) if pid else []})
+            return self._send(200, {"comments": community.comments(int(pid), viewer_id=u["id"]) if pid else []})
+        if path == "/api/community/blocked":
+            u = self._require_user()
+            if not u:
+                return
+            return self._send(200, {"blocked": community.blocked_list(u["id"])})
         return self._send(404, {"error": "not found"})
 
     def do_DELETE(self):
@@ -767,6 +781,10 @@ class Handler(BaseHTTPRequestHandler):
             "/api/community/comment": self._community_comment,
             "/api/community/follow": self._community_follow,
             "/api/community/profile": self._community_save_profile,
+            "/api/community/report": self._community_report,
+            "/api/community/block": self._community_block,
+            "/api/community/unblock": self._community_unblock,
+            "/api/admin/report/action": self._admin_report_action,
             "/api/ritual/checkin": self._ritual_checkin,
             "/api/ritual/reflect": self._ritual_reflect,
             "/api/ritual/freeze": self._ritual_freeze,
@@ -1765,11 +1783,18 @@ class Handler(BaseHTTPRequestHandler):
         u = self._require_user()
         if not u:
             return
+        # Rate-limit posting to curb spam/abuse.
+        ok, _ = ratelimit.check("community_post", str(u["id"]))
+        if not ok:
+            return self._send(429, {"error": "You’re posting too fast. Please wait a moment."})
         community.ensure_profile(u)
-        pid = community.create_post(
-            u["id"], str(data.get("type", "win")), data.get("text", ""),
-            data.get("image"), data.get("image2"),
-        )
+        try:
+            pid = community.create_post(
+                u["id"], str(data.get("type", "win")), data.get("text", ""),
+                data.get("image"), data.get("image2"),
+            )
+        except community.CommunityError as e:
+            return self._send(e.code, {"error": e.message})
         self._send(200, {"ok": True, "id": pid})
 
     def _community_like(self, data):
@@ -1782,9 +1807,54 @@ class Handler(BaseHTTPRequestHandler):
         u = self._require_user()
         if not u:
             return
+        ok, _ = ratelimit.check("community_comment", str(u["id"]))
+        if not ok:
+            return self._send(429, {"error": "You’re commenting too fast. Please wait a moment."})
         community.ensure_profile(u)
-        community.add_comment(u["id"], int(data.get("post_id", 0)), data.get("text", ""))
-        self._send(200, {"ok": True, "comments": community.comments(int(data.get("post_id", 0)))})
+        pid = int(data.get("post_id", 0))
+        try:
+            community.add_comment(u["id"], pid, data.get("text", ""))
+        except community.CommunityError as e:
+            return self._send(e.code, {"error": e.message})
+        self._send(200, {"ok": True, "comments": community.comments(pid, viewer_id=u["id"])})
+
+    def _community_report(self, data):
+        u = self._require_user()
+        if not u:
+            return
+        ok, _ = ratelimit.check("community_report", str(u["id"]))
+        if not ok:
+            return self._send(429, {"error": "Too many reports. Please try again later."})
+        try:
+            res = community.report_content(
+                u["id"], str(data.get("content_type", "")),
+                content_id=int(data["content_id"]) if data.get("content_id") else None,
+                reported_user_id=int(data["reported_user_id"]) if data.get("reported_user_id") else None,
+                reason=str(data.get("reason", "other")),
+                description=data.get("description", ""),
+            )
+        except community.CommunityError as e:
+            return self._send(e.code, {"error": e.message})
+        msg = "You’ve already reported this." if res.get("already") else \
+            "Thanks — our team will review this report."
+        self._send(200, {"ok": True, "message": msg})
+
+    def _community_block(self, data):
+        u = self._require_user()
+        if not u:
+            return
+        try:
+            res = community.block_user(u["id"], int(data.get("user_id", 0)))
+        except community.CommunityError as e:
+            return self._send(e.code, {"error": e.message})
+        self._send(200, {**res, "message": "User blocked."})
+
+    def _community_unblock(self, data):
+        u = self._require_user()
+        if not u:
+            return
+        self._send(200, {**community.unblock_user(u["id"], int(data.get("user_id", 0))),
+                         "message": "User unblocked."})
 
     def _community_follow(self, data):
         u = self._require_user()
@@ -1799,6 +1869,19 @@ class Handler(BaseHTTPRequestHandler):
         community.ensure_profile(u)
         self._send(200, {"profile": community.update_profile(
             u["id"], data.get("username"), data.get("bio"), data.get("avatar"), data.get("avatar_img"))})
+
+    def _admin_report_action(self, data):
+        u = self._require_admin()
+        if not u:
+            return
+        try:
+            res = admin.report_action(
+                u, int(data.get("report_id", 0)), str(data.get("action", "")),
+                note=data.get("note", ""), suspend_days=int(data.get("suspend_days", 7)),
+            )
+        except ValueError as e:
+            return self._send(400, {"error": str(e)})
+        self._send(200, res)
 
     # ---- billing ----
     def _checkout(self, data):
