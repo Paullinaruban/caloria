@@ -662,9 +662,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             community.ensure_profile(u)
             qs = parse_qs(urlparse(self.path).query)
-            target = (qs.get("user_id") or [str(u["id"])])[0]
-            prof = community.get_profile(int(target), u["id"])
-            return self._send(200, {"profile": prof, "posts": community.feed(u["id"], author_id=int(target))})
+            try:
+                target = int((qs.get("user_id") or [str(u["id"])])[0])
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "invalid user_id"})
+            try:
+                prof = community.get_profile(target, u["id"])
+            except community.CommunityError as e:
+                return self._send(e.code, {"error": e.message})
+            if prof is None:
+                return self._send(404, {"error": "This member's profile isn't available."})
+            return self._send(200, {"profile": prof, "posts": community.feed(u["id"], author_id=target)})
         if path == "/api/community/comments":
             u = self._require_user()
             if not u:

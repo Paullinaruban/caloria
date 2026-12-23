@@ -276,7 +276,10 @@ def _post_dict(r, viewer_id, c) -> dict:
     lvl = _level(_points(c, r["user_id"]))
     return {
         "id": r["id"], "type": r["type"], "text": r["text"], "image": r["image"], "image2": r["image2"],
-        "created_at": r["created_at"], "author_id": r["user_id"],
+        # Expose the author id as BOTH author_id (legacy) and user_id. The client's
+        # report/block menu and "open member profile" link read user_id; without it
+        # they got `undefined`, which broke the profile lookup and hid the ⋯ menu.
+        "created_at": r["created_at"], "author_id": r["user_id"], "user_id": r["user_id"],
         "username": r["username"], "avatar": r["avatar"], "avatar_img": r["avatar_img"],
         "level": lvl["level"], "level_name": lvl["name"],
         "likes": likes, "liked": liked, "comments": ncom,
@@ -339,8 +342,8 @@ def comments(post_id: int, viewer_id: int = None) -> list:
             "JOIN member_profiles mp ON mp.user_id=cm.user_id WHERE cm.post_id=? ORDER BY cm.id ASC LIMIT 100",
             (post_id,),
         ).fetchall()
-    return [{"id": r["id"], "text": r["text"], "created_at": r["created_at"], "username": r["username"],
-             "avatar": r["avatar"], "avatar_img": r["avatar_img"]}
+    return [{"id": r["id"], "user_id": r["user_id"], "text": r["text"], "created_at": r["created_at"],
+             "username": r["username"], "avatar": r["avatar"], "avatar_img": r["avatar_img"]}
             for r in rows if r["user_id"] not in blocked]
 
 

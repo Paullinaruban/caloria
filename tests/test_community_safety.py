@@ -249,6 +249,24 @@ def _():
         config.MODERATION_FAIL_CLOSED = saved_flag
 
 
+@test("14 feed & comments expose user_id; another member's profile loads")
+def _():
+    a = make_user(); b = make_user()
+    pb = community.create_post(b, "win", "B post for profile test")
+    community.add_comment(b, pb, "B comment")
+    # Feed rows (as the client receives them) must carry user_id for the report/block
+    # menu and the member-profile link — regression guard for the author_id/user_id bug.
+    fa = community.feed(a)
+    assert fa and all("user_id" in p for p in fa), "feed posts must include user_id"
+    bp = next(p for p in fa if p["id"] == pb)
+    assert bp["user_id"] == b, ("feed user_id must be the author", bp["user_id"], b)
+    cms = community.comments(pb, viewer_id=a)
+    assert cms and all("user_id" in c for c in cms), "comments must include user_id"
+    # A normal member's profile loads for another viewer (what powers "open profile").
+    prof = community.get_profile(b, a)
+    assert prof and prof["user_id"] == b and prof["stats"]["posts"] >= 1, prof
+
+
 if __name__ == "__main__":
     for desc, fn in _tests:
         try:
