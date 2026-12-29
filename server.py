@@ -19,6 +19,7 @@ import admin
 import appauth
 import appstore
 import push
+import pushprefs
 import aicost
 import auth
 import insights
@@ -252,7 +253,8 @@ class Handler(BaseHTTPRequestHandler):
         # X-Caloria-App secret; no Turnstile. The website flow is untouched.
         "/api/app/verify/start", "/api/app/verify/check", "/api/app/register",
         "/api/app/login", "/api/app/iap/grant",
-        "/api/app/push/register", "/api/app/push/unregister",
+        "/api/app/push/register", "/api/app/push/unregister", "/api/app/push/prefs",
+        "/api/app/push/test", "/api/app/push/opened", "/api/app/push/debug",
         # Winter Arc one-click product-announcement unsubscribe (token-based).
         "/api/winterarc/unsubscribe",
         # Recovery/marketing one-click unsubscribe (token-based, public).
@@ -482,6 +484,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_admin():
                 return
             return self._send(200, wheel.conversion_summary())
+        if path == "/api/admin/push":
+            if not self._require_admin():
+                return
+            import pushengine
+            return self._send(200, pushengine.stats())
         if path == "/api/admin/ai-usage":
             if not self._require_admin():
                 return
@@ -780,6 +787,10 @@ class Handler(BaseHTTPRequestHandler):
             "/api/app/iap/grant": self._app_iap_grant,
             "/api/app/push/register": self._app_push_register,
             "/api/app/push/unregister": self._app_push_unregister,
+            "/api/app/push/prefs": self._app_push_prefs,
+            "/api/app/push/test": self._app_push_test,
+            "/api/app/push/opened": self._app_push_opened,
+            "/api/app/push/debug": self._app_push_debug,
             "/api/analyze": self._analyze,
             "/api/correct": self._correct,
             "/api/meals": self._save_meal,
@@ -1257,7 +1268,95 @@ class Handler(BaseHTTPRequestHandler):
         ok = push.register_token(token, (u["id"] if u else None), environment=env)
         if not ok:
             return self._send(400, {"error": "Invalid device token."})
+        # Capture the device's IANA timezone for local-time scheduling (best-effort;
+        # an unknown tz is ignored). Only meaningful once a user is signed in.
+        tz = data.get("timezone")
+        if u and tz:
+            try:
+                pushprefs.set_timezone(u["id"], tz)
+            except Exception as e:  # noqa: BLE001 — never fail registration over tz
+                print(f"[caloria][push] tz capture skipped: {e}")
         self._send(200, {"ok": True})
+
+    def _app_push_prefs(self, data):
+        """Read or update the signed-in user's push preferences (app-gated, user-required).
+        Body may contain any of: master, the six category toggles, quiet_start,
+        quiet_end, timezone. Always returns the full current preferences."""
+        if not self._app_gate():
+            return
+        u = self._user()
+        if not u:
+            return self._send(401, {"error": "login required"})
+        changes = {k: v for k, v in (data or {}).items()
+                   if k in ("master", *pushprefs.CATEGORIES, "quiet_start", "quiet_end", "timezone")}
+        prefs = pushprefs.set_prefs(u["id"], changes) if changes else pushprefs.get(u["id"])
+        self._send(200, {"ok": True, "prefs": prefs, "categories": list(pushprefs.CATEGORIES)})
+
+    def _app_push_test(self, data):
+        """Send ONE sample notification to the CALLER'S OWN devices for on-device
+        verification (app-gated, user-required). Cannot reach any other user."""
+        if not self._app_gate():
+            return
+        u = self._user()
+        if not u:
+            return self._send(401, {"error": "login required"})
+        import pushengine
+        result = pushengine.send_test(u["id"], str((data or {}).get("category", "") or "") or None)
+        self._send(200, {"ok": True, **result})
+
+    def _app_push_opened(self, data):
+        """Record that the signed-in user TAPPED a notification (open tracking +
+        adaptive frequency). Body: {d: <dedup_key>}. App-gated, user-required."""
+        if not self._app_gate():
+            return
+        u = self._user()
+        if not u:
+            return self._send(401, {"error": "login required"})
+        import pushengine
+        marked = pushengine.mark_opened(u["id"], str((data or {}).get("d", "")).strip())
+        self._send(200, {"ok": True, "recorded": marked})
+
+    def _app_push_debug(self, data):
+        """DEV-ONLY test harness for the retention engine (app-gated, user-required).
+        Restricted to an ADMIN or a user in PUSH_TEST_USER_IDS, and acts ONLY on the
+        caller's own device tokens — so it can never reach a real user and does NOT
+        depend on PUSH_CAMPAIGNS_ENABLED (that stays off in production). Actions:
+          • {action:"list"}                              → all fireable trigger keys
+          • {action:"fire", trigger, days?, respect_quiet?} → fire ONE trigger now
+          • {action:"simulate", days, respect_quiet?}    → run the decision engine for
+            N days inactive (days<=0 = active-again, proves the sequence stops)
+          • {action:"reset"}                              → clear caller's push_history
+        None of these mutate meals / users / subscription data."""
+        if not self._app_gate():
+            return
+        u = self._user()
+        if not u:
+            return self._send(401, {"error": "login required"})
+        if not (self._is_admin(u) or int(u["id"]) in config.PUSH_TEST_USER_IDS):
+            return self._send(403, {"error": "debug push is limited to admin / test accounts"})
+        import pushengine
+        action = str((data or {}).get("action", "")).strip().lower()
+        respect_quiet = bool((data or {}).get("respect_quiet", False))
+        if action == "list":
+            return self._send(200, {"ok": True, "triggers": pushengine.debug_scenarios()})
+        if action == "reset":
+            return self._send(200, {"ok": True, **pushengine.debug_reset(u["id"])})
+        if action == "fire":
+            trig = str((data or {}).get("trigger", "")).strip()
+            days = (data or {}).get("days")
+            return self._send(200, {"ok": True,
+                                    **pushengine.debug_fire(u["id"], trig, days=days,
+                                                            respect_quiet=respect_quiet)})
+        if action == "simulate":
+            try:
+                days = int((data or {}).get("days", 0))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "days must be an integer"})
+            return self._send(200, {"ok": True,
+                                    **pushengine.debug_simulate(u["id"], days,
+                                                                respect_quiet=respect_quiet)})
+        return self._send(400, {"error": "unknown action",
+                                "actions": ["list", "fire", "simulate", "reset"]})
 
     def _app_push_unregister(self, data):
         """Remove ONE device's APNs token on logout (app-gated). Deletes only the given
@@ -2080,6 +2179,11 @@ def main():
     # RECOVERY_EMAILS_ENABLED (default OFF); in test mode delivery is restricted
     # to RECOVERY_TEST_EMAILS so nothing can escape before production approval.
     threading.Thread(target=recovery.run_scheduler, daemon=True).start()
+    # Automated PUSH retention scheduler (daemon). Only auto-sends when
+    # PUSH_CAMPAIGNS_ENABLED (default OFF) AND APNs is configured; when
+    # PUSH_TEST_USER_IDS is set, only those users are targeted (dev-safe).
+    import pushengine
+    threading.Thread(target=pushengine.run_scheduler, daemon=True).start()
     httpd = ThreadingHTTPServer((config.HOST, config.PORT), Handler)
     print(f"Caloria API on http://{config.HOST}:{config.PORT}")
     print(f"  OpenAI: {'configured' if config.openai_ready() else 'NOT configured'} "

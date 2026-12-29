@@ -804,3 +804,41 @@ def apns_private_key_pem() -> str:
 def apns_ready() -> bool:
     """True only when every APNs credential is present (so we never half-send)."""
     return bool(APNS_KEY_ID and APNS_TEAM_ID and APNS_BUNDLE_ID and apns_private_key_pem())
+
+
+# --- Automated PUSH retention engine (pushengine.py) ---------------------------
+# A background daemon evaluates each user's real activity and sends personalized,
+# behavior-based notifications (daily motivation, meal/workout reminders, streaks,
+# feature discovery, subscription retention). It reuses the APNs infra above.
+#
+# OFF by default: NOTHING auto-sends to real users until PUSH_CAMPAIGNS_ENABLED=true
+# AND APNs is configured. While testing, set PUSH_TEST_USER_IDS to your own user id(s)
+# — the scheduler then only targets those users, so nothing can escape to real users.
+PUSH_CAMPAIGNS_ENABLED = os.environ.get("PUSH_CAMPAIGNS_ENABLED", "false").lower() == "true"
+PUSH_TEST_USER_IDS = {
+    int(x) for x in os.environ.get("PUSH_TEST_USER_IDS", "").replace(" ", "").split(",") if x.strip().isdigit()
+}
+# Scheduler cadence + hard per-tick ceiling (APNs reputation / safety guard).
+PUSH_TICK_SECONDS   = int(os.environ.get("PUSH_TICK_SECONDS", "900"))   # evaluate every 15 min
+PUSH_MAX_PER_TICK   = int(os.environ.get("PUSH_MAX_PER_TICK", "200"))   # notifications sent per tick
+# At most this many MARKETING/motivational pushes per user per local day
+# (daily_motivation + feature_discovery + subscription_retention count as marketing;
+# meal/workout reminders and streak/achievement celebrations do not).
+PUSH_MAX_MARKETING_PER_DAY = int(os.environ.get("PUSH_MAX_MARKETING_PER_DAY", "2"))
+# Default IANA timezone when a user hasn't reported one (used for local scheduling).
+PUSH_DEFAULT_TZ = os.environ.get("PUSH_DEFAULT_TZ", "America/New_York").strip() or "America/New_York"
+# Default quiet-hours window (local hours, [start, end) wrapping midnight). A user's
+# stored push_prefs override these.
+PUSH_QUIET_START = int(os.environ.get("PUSH_QUIET_START", "21"))
+PUSH_QUIET_END   = int(os.environ.get("PUSH_QUIET_END", "8"))
+# Default suggested send times (local hour) per schedule slot. Each is only sent
+# when its trigger is actually relevant for the user (see pushengine.py).
+PUSH_TIME_MORNING   = int(os.environ.get("PUSH_TIME_MORNING", "9"))    # daily motivation
+PUSH_TIME_MIDDAY    = int(os.environ.get("PUSH_TIME_MIDDAY", "12"))    # 12:30 meal nudge (minute below)
+PUSH_TIME_EVENING   = int(os.environ.get("PUSH_TIME_EVENING", "17"))   # 17:30 workout (minute below)
+PUSH_TIME_CHECKIN   = int(os.environ.get("PUSH_TIME_CHECKIN", "20"))   # 20:30 evening check-in
+
+
+def push_campaigns_ready() -> bool:
+    """The retention daemon only auto-sends when explicitly enabled AND APNs works."""
+    return bool(PUSH_CAMPAIGNS_ENABLED and apns_ready())

@@ -222,6 +222,53 @@ def init_db() -> None:
             )"""
         )
         c.execute("CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id)")
+        # Per-user PUSH notification preferences (master toggle + six categories,
+        # quiet hours, and the user's IANA timezone). One row per user; absent row
+        # means "all defaults on". See pushprefs.py for defaults + accessors.
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS push_prefs (
+                user_id               INTEGER PRIMARY KEY,
+                master                INTEGER NOT NULL DEFAULT 1,
+                daily_motivation      INTEGER NOT NULL DEFAULT 1,
+                meal_tracking         INTEGER NOT NULL DEFAULT 1,
+                workout_reminders     INTEGER NOT NULL DEFAULT 1,
+                streaks_achievements  INTEGER NOT NULL DEFAULT 1,
+                feature_discovery     INTEGER NOT NULL DEFAULT 1,
+                subscription_retention INTEGER NOT NULL DEFAULT 1,
+                quiet_start           INTEGER NOT NULL DEFAULT 21,  -- local hour quiet begins
+                quiet_end             INTEGER NOT NULL DEFAULT 8,   -- local hour quiet ends
+                timezone              TEXT,                         -- IANA, e.g. America/New_York
+                updated_at            TEXT DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        # PUSH delivery history + idempotency. dedup_key = category/trigger + period
+        # (date or ISO-week); the UNIQUE(user_id, dedup_key) index makes every send
+        # claim its slot exactly once (INSERT OR IGNORE), so a scheduler restart or a
+        # double tick can never double-send. Also powers admin delivery stats.
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS push_history (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id     INTEGER NOT NULL,
+                category    TEXT NOT NULL,
+                trigger_key TEXT NOT NULL,
+                dedup_key   TEXT NOT NULL,
+                title       TEXT,
+                body        TEXT,
+                deep_link   TEXT,
+                status      TEXT NOT NULL DEFAULT 'queued',  -- queued|sent|failed|skipped
+                detail      TEXT,
+                attempted   INTEGER NOT NULL DEFAULT 0,
+                delivered   INTEGER NOT NULL DEFAULT 0,
+                created_at  TEXT DEFAULT CURRENT_TIMESTAMP,
+                sent_at     TEXT
+            )"""
+        )
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_push_hist_dedup ON push_history(user_id, dedup_key)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_push_hist_user ON push_history(user_id, created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_push_hist_cat ON push_history(category, created_at)")
+        # Engagement: set when the user taps the notification (open-tracking +
+        # adaptive frequency for users who consistently ignore).
+        _add_column(c, "push_history", "opened_at", "TEXT")
         # Retention-email log — dedupes sends (one per user/type/period).
         c.execute(
             """CREATE TABLE IF NOT EXISTS email_log (

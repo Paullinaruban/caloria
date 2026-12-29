@@ -1,0 +1,844 @@
+"""pushengine.py — automated, behavior-based PUSH retention engine.
+
+Evaluates each user's REAL activity and sends personalized notifications only when
+the relevant action is actually incomplete. Reuses the APNs infra (apns/push),
+preferences + quiet hours + timezone (pushprefs), and brand-voice copy (pushcopy).
+
+Safety (mirrors the email schedulers):
+  • OFF by default — nothing auto-sends unless config.push_campaigns_ready()
+    (PUSH_CAMPAIGNS_ENABLED=true AND APNs configured).
+  • When PUSH_TEST_USER_IDS is set, ONLY those users are targeted, so nothing can
+    escape to real users during development.
+  • Idempotent: every send claims a UNIQUE (user_id, dedup_key) row in push_history
+    (INSERT OR IGNORE) BEFORE sending, so a restart or double-tick never double-sends.
+  • Respects master switch + per-category toggles, quiet hours (local tz), and a
+    per-user per-day marketing cap.
+  • Never sends a workout reminder after the workout is completed; never nudges an
+    action the user already did today.
+"""
+from __future__ import annotations
+
+import datetime
+
+import config
+import db
+import pushcopy
+import pushprefs
+
+try:
+    import workout
+except Exception:  # noqa: BLE001
+    workout = None
+try:
+    import auth
+except Exception:  # noqa: BLE001
+    auth = None
+
+
+# ---------------------------------------------------------------------------
+# Activity signals (cheap per-user queries — no heavy journey.compute per tick).
+# ---------------------------------------------------------------------------
+def _d(s) -> str:
+    return str(s)[:10] if s else ""
+
+
+def signals(user_id: int, row=None) -> dict:
+    today = datetime.date.today()
+    with db.cursor() as c:
+        if row is None:
+            row = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        meals = c.execute("SELECT created_at FROM meals WHERE user_id=?", (user_id,)).fetchall()
+        rituals = c.execute("SELECT date FROM daily_rituals WHERE user_id=?", (user_id,)).fetchall()
+        coach_n = c.execute("SELECT COUNT(*) n FROM coach_messages WHERE user_id=? AND role='user'",
+                            (user_id,)).fetchone()
+        coach_first = c.execute(
+            "SELECT substr(MIN(created_at),1,10) d FROM coach_messages WHERE user_id=? AND role='user'",
+            (user_id,)).fetchone()
+        ach_today = c.execute(
+            "SELECT key FROM achievements WHERE user_id=? AND substr(unlocked_at,1,10)=?",
+            (user_id, today.isoformat())).fetchall()
+    meal_days = {_d(r["created_at"]) for r in meals if r["created_at"]}
+    checkin_days = {str(r["date"])[:10] for r in rituals if r["date"]}
+    wk_days = set()
+    wk_today = False
+    has_plan = False
+    if workout is not None:
+        try:
+            wk_days = {str(d)[:10] for d in workout.completion_days(user_id)}
+            wk_today = workout.completed_today(user_id)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            with db.cursor() as c:
+                has_plan = c.execute("SELECT 1 FROM active_workout WHERE user_id=? LIMIT 1",
+                                     (user_id,)).fetchone() is not None
+        except Exception:  # noqa: BLE001
+            has_plan = False
+
+    active_days = meal_days | checkin_days | wk_days
+    last_active = max(active_days) if active_days else None
+    days_inactive = None
+    if last_active:
+        try:
+            days_inactive = (today - datetime.date.fromisoformat(last_active)).days
+        except ValueError:
+            days_inactive = None
+
+    # Consecutive-day streak ending today or yesterday (grace of one day).
+    streak = 0
+    probe = today if today.isoformat() in active_days else (today - datetime.timedelta(days=1))
+    while probe.isoformat() in active_days:
+        streak += 1
+        probe -= datetime.timedelta(days=1)
+
+    created = _d(row["created_at"]) if row else ""
+    acct_age = None
+    if created:
+        try:
+            acct_age = (today - datetime.date.fromisoformat(created)).days
+        except ValueError:
+            acct_age = None
+
+    sub_at = _d(_get(row, "subscribed_at"))
+    sub_age = None
+    if sub_at:
+        try:
+            sub_age = (today - datetime.date.fromisoformat(sub_at)).days
+        except ValueError:
+            sub_age = None
+
+    # Previous active day strictly before today → detect a RETURN after a gap.
+    prior_days = sorted(d for d in active_days if d < today.isoformat())
+    prev_active = prior_days[-1] if prior_days else None
+    return_gap = None
+    active_today = today.isoformat() in active_days
+    if active_today and prev_active:
+        try:
+            return_gap = (today - datetime.date.fromisoformat(prev_active)).days
+        except ValueError:
+            return_gap = None
+
+    premium = bool(auth.is_premium(row)) if (auth and row is not None) else False
+    status = str(_get(row, "subscription_status") or "").lower()
+
+    # Behavior profile → drives personalized re-engagement + activation.
+    meals_total = len(meals)
+    used_scan = int(_get(row, "scans_used") or 0) > 0
+    used_coach = int(coach_n["n"] if coach_n else 0) > 0
+    did_workout = len(wk_days) > 0
+    # Dominant prior interest, by strength of signal.
+    if did_workout:
+        dominant = "workout"
+    elif meals_total > 0:
+        dominant = "meal"
+    elif used_coach:
+        dominant = "coach"
+    elif not used_scan:
+        dominant = "scan"
+    else:
+        dominant = None
+
+    # Inactivity escalation tier (one message per threshold crossing). Day 2 and the
+    # 1-day gaps between tiers intentionally send nothing.
+    di = days_inactive
+    tier = None
+    if di is not None:
+        if di == 1:
+            tier = "24h"
+        elif 3 <= di < 7:
+            tier = "3d"
+        elif 7 <= di < 14:
+            tier = "7d"
+        elif di >= 14:
+            tier = "14d"
+
+    # Trial expiry (real timestamp only — never invented). iap_expires_at is the
+    # current period end; during a trial that is the trial end.
+    trial_expires = _d(_get(row, "iap_expires_at"))
+    trial_days_left = None
+    if trial_expires:
+        try:
+            trial_days_left = (datetime.date.fromisoformat(trial_expires) - today).days
+        except ValueError:
+            trial_days_left = None
+
+    return {
+        "today": today,
+        "name": (row["name"] if row and _get(row, "name") else "") or "",
+        "account_age_days": acct_age,
+        "onboarded": bool(_get(row, "profile_json")),
+        "premium": premium,
+        "status": status,
+        "is_trial": status == "trialing",
+        "canceled": status in ("canceled", "cancelled"),
+        "subscriber_age_days": sub_age,
+        "scans_used": int(_get(row, "scans_used") or 0),
+        "used_scan": used_scan,
+        "used_coach": used_coach,
+        "did_workout": did_workout,
+        "meals_total": meals_total,
+        "meal_today": today.isoformat() in meal_days,
+        "first_meal_today": (meals_total >= 1 and meal_days == {today.isoformat()}),
+        "first_coach_today": (used_coach and coach_first and str(coach_first["d"]) == today.isoformat()),
+        "checkin_today": today.isoformat() in checkin_days,
+        "has_workout_plan": has_plan,
+        "workout_today": wk_today,
+        "streak": streak,
+        "days_inactive": days_inactive,
+        "reengage_tier": tier,
+        "reengage_episode": (prev_active or last_active or ""),
+        "dominant_behavior": dominant,
+        "active_today": active_today,
+        "return_gap": return_gap,
+        "trial_days_left": trial_days_left,
+        "achievements_today": [r["key"] for r in ach_today],
+    }
+
+
+def _get(row, key, default=None):
+    if row is None:
+        return default
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+# ---------------------------------------------------------------------------
+# Trigger catalog. kind 'slot' fires in a local-time window; 'event' fires
+# whenever its condition holds (outside quiet hours). Ordered by priority.
+# ---------------------------------------------------------------------------
+def _iso_week(d: datetime.date) -> str:
+    y, w, _ = d.isocalendar()
+    return f"{y}W{w:02d}"
+
+
+_SLOT_WINDOW_H = 3  # a slot stays "due" for this many hours (dedup prevents repeats)
+
+# Decision-engine PRIORITY bands (lower = more important), per the spec:
+#  1 account/subscription info · 2 user-requested reminders · 3 onboarding/activation
+#  4 inactivity re-engagement · 5 positive reinforcement · 6 feature discovery/marketing
+P_SUBSCRIPTION = 1
+P_REMINDER     = 2
+P_ACTIVATION   = 3
+P_INACTIVITY   = 4
+P_REINFORCE    = 5
+P_DISCOVERY    = 6
+
+
+def _reengage_copy(s: dict) -> str:
+    """Personalized re-engagement copy: behavior-flavored when we know the user's
+    dominant prior interest, otherwise the escalating tier message."""
+    flavor = {"workout": "reengage_workout", "meal": "reengage_meal",
+              "coach": "reengage_coach", "scan": "reengage_scan"}.get(s.get("dominant_behavior"))
+    # On the strongest tier (14d) always use the warm generic "we saved your spot"
+    # message; otherwise prefer the behavior-flavored line when we have one.
+    if s.get("reengage_tier") == "14d" or not flavor:
+        return {"24h": "reengage_24h", "3d": "reengage_3d",
+                "7d": "reengage_7d", "14d": "reengage_14d"}.get(s.get("reengage_tier"), "reengage_7d")
+    return flavor
+
+
+def _reengage_link(s: dict) -> str:
+    return {"workout": "workout", "meal": "scan", "coach": "coach",
+            "scan": "scan"}.get(s.get("dominant_behavior"), "checkin")
+
+
+# Each trigger: key, category, link, kind, priority, (hour,minute) for slots,
+# relevant(sig,dt), period(sig,dt) -> dedup suffix, copy key (or copy_fn/link_fn),
+# optional ctx(sig) -> format dict.
+TRIGGERS = [
+    # ---- (1) account / subscription information -------------------------------
+    {"key": "trial_ending", "category": "subscription_retention", "link": "premium", "kind": "event",
+     "priority": P_SUBSCRIPTION,
+     "relevant": lambda s, dt: (s["is_trial"] and s["trial_days_left"] is not None
+                                and 0 <= s["trial_days_left"] <= 1),
+     "period": lambda s, dt: f"trialend:{dt.date().isoformat()}", "copy": "trial_ending"},
+
+    {"key": "sub_new_subscriber", "category": "subscription_retention", "link": "coach", "kind": "event",
+     "priority": P_SUBSCRIPTION,
+     "relevant": lambda s, dt: (s["premium"] and s["subscriber_age_days"] is not None and s["subscriber_age_days"] <= 1),
+     "period": lambda s, dt: "once", "copy": "sub_new_subscriber"},
+
+    # ---- (2) user-requested reminders (time-slot) -----------------------------
+    {"key": "meal_midday", "category": "meal_tracking", "link": "scan", "kind": "slot",
+     "priority": P_REMINDER, "at": (config.PUSH_TIME_MIDDAY, 30),
+     "relevant": lambda s, dt: (not s["meal_today"] and s["meals_total"] > 0),
+     "period": lambda s, dt: dt.date().isoformat(), "copy": "meal_midday"},
+
+    {"key": "workout_reminder", "category": "workout_reminders", "link": "workout", "kind": "slot",
+     "priority": P_REMINDER, "at": (config.PUSH_TIME_EVENING, 30),
+     "relevant": lambda s, dt: (s["has_workout_plan"] and not s["workout_today"]),
+     "period": lambda s, dt: dt.date().isoformat(), "copy": "workout_reminder"},
+
+    {"key": "meal_evening", "category": "meal_tracking", "link": "checkin", "kind": "slot",
+     "priority": P_REMINDER, "at": (config.PUSH_TIME_CHECKIN, 30),
+     "relevant": lambda s, dt: (not s["meal_today"] and not s["checkin_today"] and s["meals_total"] > 0),
+     "period": lambda s, dt: dt.date().isoformat(), "copy": "meal_evening"},
+
+    # ---- (3) onboarding & new-user activation ---------------------------------
+    {"key": "welcome", "category": "feature_discovery", "link": "home", "kind": "event",
+     "priority": P_ACTIVATION,
+     "relevant": lambda s, dt: (s["account_age_days"] is not None and s["account_age_days"] <= 1),
+     "period": lambda s, dt: "once", "copy": "welcome"},
+
+    {"key": "incomplete_onboarding", "category": "feature_discovery", "link": "onboarding", "kind": "event",
+     "priority": P_ACTIVATION,
+     "relevant": lambda s, dt: (not s["onboarded"] and (s["account_age_days"] or 0) >= 1),
+     "period": lambda s, dt: dt.date().isoformat(), "copy": "incomplete_onboarding"},
+
+    {"key": "activate_first_meal", "category": "meal_tracking", "link": "scan", "kind": "event",
+     "priority": P_ACTIVATION,
+     "relevant": lambda s, dt: (s["onboarded"] and s["meals_total"] == 0 and (s["account_age_days"] or 0) >= 1),
+     "period": lambda s, dt: _iso_week(dt.date()), "copy": "activate_first_meal"},
+
+    {"key": "activate_workout_plan", "category": "feature_discovery", "link": "plan", "kind": "event",
+     "priority": P_ACTIVATION,
+     "relevant": lambda s, dt: (s["onboarded"] and not s["has_workout_plan"] and (s["account_age_days"] or 0) >= 2),
+     "period": lambda s, dt: _iso_week(dt.date()), "copy": "discover_plan"},
+
+    # ---- (4) inactivity re-engagement (one personalized message per tier) -----
+    {"key": "reengage", "category": "daily_motivation", "kind": "event",
+     "priority": P_INACTIVITY,
+     "relevant": lambda s, dt: s["reengage_tier"] is not None,
+     "period": lambda s, dt: f"{s['reengage_tier']}:{s['reengage_episode']}",
+     "copy_fn": _reengage_copy, "link_fn": _reengage_link},
+
+    {"key": "sub_inactive", "category": "subscription_retention", "link": "home", "kind": "event",
+     "priority": P_INACTIVITY,
+     "relevant": lambda s, dt: (s["premium"] and not s["canceled"] and (s["days_inactive"] or 0) >= 7),
+     "period": lambda s, dt: _iso_week(dt.date()), "copy": "sub_inactive"},
+
+    # ---- (5) positive reinforcement -------------------------------------------
+    {"key": "welcome_back", "category": "streaks_achievements", "link": "home", "kind": "event",
+     "priority": P_REINFORCE,
+     "relevant": lambda s, dt: (s["active_today"] and (s["return_gap"] or 0) >= 3),
+     "period": lambda s, dt: f"back:{dt.date().isoformat()}", "copy": "welcome_back"},
+
+    {"key": "workout_completed", "category": "streaks_achievements", "link": "journey", "kind": "event",
+     "priority": P_REINFORCE,
+     "relevant": lambda s, dt: s["workout_today"],
+     "period": lambda s, dt: dt.date().isoformat(), "copy": "workout_completed"},
+
+    {"key": "first_meal", "category": "streaks_achievements", "link": "journey", "kind": "event",
+     "priority": P_REINFORCE,
+     "relevant": lambda s, dt: s["first_meal_today"],
+     "period": lambda s, dt: "once", "copy": "first_meal"},
+
+    {"key": "first_coach", "category": "streaks_achievements", "link": "coach", "kind": "event",
+     "priority": P_REINFORCE,
+     "relevant": lambda s, dt: bool(s["first_coach_today"]),
+     "period": lambda s, dt: "once", "copy": "first_coach"},
+
+    {"key": "streak_milestone", "category": "streaks_achievements", "link": "journey", "kind": "event",
+     "priority": P_REINFORCE,
+     "relevant": lambda s, dt: s["streak"] in (3, 7, 14, 30, 60, 100),
+     "period": lambda s, dt: f"m{s['streak']}", "copy": "streak_milestone",
+     "ctx": lambda s: {"n": s["streak"]}},
+
+    {"key": "achievement", "category": "streaks_achievements", "link": "journey", "kind": "event",
+     "priority": P_REINFORCE,
+     "relevant": lambda s, dt: bool(s["achievements_today"]),
+     "period": lambda s, dt: "ach:" + ",".join(sorted(s["achievements_today"])), "copy": "achievement"},
+
+    # ---- (6) feature discovery & marketing ------------------------------------
+    {"key": "daily_motivation", "category": "daily_motivation", "link": "home", "kind": "slot",
+     "priority": P_DISCOVERY, "at": (config.PUSH_TIME_MORNING, 0),
+     "relevant": lambda s, dt: True,
+     "period": lambda s, dt: dt.date().isoformat(), "copy": "daily_motivation"},
+
+    {"key": "discover_scan", "category": "feature_discovery", "link": "scan", "kind": "event",
+     "priority": P_DISCOVERY,
+     "relevant": lambda s, dt: (not s["used_scan"] and (s["account_age_days"] or 0) >= 1 and s["onboarded"]),
+     "period": lambda s, dt: _iso_week(dt.date()), "copy": "discover_scan"},
+
+    {"key": "discover_coach", "category": "feature_discovery", "link": "coach", "kind": "event",
+     "priority": P_DISCOVERY,
+     "relevant": lambda s, dt: (not s["used_coach"] and (s["account_age_days"] or 0) >= 2 and s["onboarded"]),
+     "period": lambda s, dt: _iso_week(dt.date()), "copy": "discover_coach"},
+
+    {"key": "sub_premium_unused", "category": "subscription_retention", "link": "coach", "kind": "event",
+     "priority": P_DISCOVERY,
+     "relevant": lambda s, dt: (s["premium"] and not s["canceled"] and (s["account_age_days"] or 0) >= 2
+                                and not s["used_coach"] and not s["used_scan"]),
+     "period": lambda s, dt: _iso_week(dt.date()), "copy": "sub_premium_unused"},
+
+    {"key": "sub_trial", "category": "subscription_retention", "link": "scan", "kind": "event",
+     "priority": P_DISCOVERY,
+     "relevant": lambda s, dt: (s["is_trial"] and not (s["used_scan"] and s["used_coach"])),
+     "period": lambda s, dt: _iso_week(dt.date()), "copy": "sub_trial"},
+]
+
+
+def _slot_due(trig: dict, local_dt: datetime.datetime) -> bool:
+    """True if the current local time is within the slot's [at, at+window) window."""
+    h, m = trig["at"]
+    slot = local_dt.replace(hour=h % 24, minute=m % 60, second=0, microsecond=0)
+    end = slot + datetime.timedelta(hours=_SLOT_WINDOW_H)
+    return slot <= local_dt < end
+
+
+# ---------------------------------------------------------------------------
+# Evaluation + send
+# ---------------------------------------------------------------------------
+def _tokens_for_user_env(user_id: int) -> list[str]:
+    """This user's device tokens in the CURRENT APNs environment only."""
+    env = "sandbox" if config.APNS_USE_SANDBOX else "production"
+    with db.cursor() as c:
+        rows = c.execute("SELECT token FROM device_tokens WHERE user_id=? AND environment=?",
+                         (user_id, env)).fetchall()
+    return [r["token"] for r in rows]
+
+
+def _marketing_sent_last_day(user_id: int) -> int:
+    marks = ",".join("?" * len(pushprefs.MARKETING_CATEGORIES))
+    with db.cursor() as c:
+        row = c.execute(
+            f"SELECT COUNT(*) n FROM push_history WHERE user_id=? AND status='sent' "
+            f"AND category IN ({marks}) AND created_at >= datetime('now','-1 day')",
+            (user_id, *sorted(pushprefs.MARKETING_CATEGORIES))).fetchone()
+    return int(row["n"] if row else 0)
+
+
+def _marketing_cap_for(user_id: int) -> int:
+    """ADAPTIVE: reduce the marketing cap for users who consistently ignore pushes.
+    Looks at recent (14-day) marketing sends vs opens:
+      • >=10 sent, 0 opened  → pause marketing (0/day)
+      • >=6  sent, 0 opened  → throttle to 1/day
+      • otherwise            → the configured cap
+    Opening anything resets them to the normal cap."""
+    base = config.PUSH_MAX_MARKETING_PER_DAY
+    marks = ",".join("?" * len(pushprefs.MARKETING_CATEGORIES))
+    with db.cursor() as c:
+        row = c.execute(
+            f"SELECT COUNT(*) n, SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END) opened "
+            f"FROM push_history WHERE user_id=? AND status='sent' AND category IN ({marks}) "
+            f"AND created_at >= datetime('now','-14 day')",
+            (user_id, *sorted(pushprefs.MARKETING_CATEGORIES))).fetchone()
+    sent = int(row["n"] or 0) if row else 0
+    opened = int(row["opened"] or 0) if row else 0
+    if opened == 0:
+        if sent >= 10:
+            return 0
+        if sent >= 6:
+            return 1
+    return base
+
+
+def mark_opened(user_id: int, dedup_key: str) -> bool:
+    """Record a notification tap (open tracking + adaptive frequency). Idempotent."""
+    if not user_id or not dedup_key:
+        return False
+    with db.cursor() as c:
+        cur = c.execute(
+            "UPDATE push_history SET opened_at=datetime('now') "
+            "WHERE user_id=? AND dedup_key=? AND opened_at IS NULL",
+            (user_id, dedup_key))
+        return cur.rowcount > 0
+
+
+def _already_handled(user_id: int, dedup_key: str) -> bool:
+    with db.cursor() as c:
+        return c.execute("SELECT 1 FROM push_history WHERE user_id=? AND dedup_key=?",
+                         (user_id, dedup_key)).fetchone() is not None
+
+
+def _claim(user_id: int, trig: dict, dedup_key: str, msg: dict, link: str | None = None) -> bool:
+    """Reserve the unique slot BEFORE sending (idempotency). True if we got it."""
+    with db.cursor() as c:
+        cur = c.execute(
+            "INSERT OR IGNORE INTO push_history "
+            "(user_id, category, trigger_key, dedup_key, title, body, deep_link, status) "
+            "VALUES (?,?,?,?,?,?,?, 'queued')",
+            (user_id, trig["category"], trig["key"], dedup_key,
+             msg["title"], msg["body"], link if link is not None else trig.get("link")))
+        return cur.rowcount == 1
+
+
+def _finalize(user_id: int, dedup_key: str, status: str, attempted: int, delivered: int, detail: str = ""):
+    with db.cursor() as c:
+        c.execute(
+            "UPDATE push_history SET status=?, attempted=?, delivered=?, detail=?, "
+            "sent_at=datetime('now') WHERE user_id=? AND dedup_key=?",
+            (status, attempted, delivered, detail[:200], user_id, dedup_key))
+
+
+def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = None,
+                  prefs: dict | None = None, sig: dict | None = None,
+                  force_slots: bool = False) -> list[dict]:
+    """Return the list of DUE notifications for a user (gated by prefs, quiet hours,
+    time window, dedup and the marketing cap). Does NOT send — pure/testable.
+
+    `sig` lets a caller INJECT a synthetic signals dict (debug/test harness) so an
+    inactivity scenario can be evaluated without mutating real data; `force_slots`
+    treats time-slot triggers as due regardless of the clock (for on-demand testing)."""
+    prefs = prefs if prefs is not None else pushprefs.get(user_id)
+    now_local = now_local or pushprefs.local_now(prefs)
+    if not prefs.get("master", 1):
+        return []
+    if pushprefs.in_quiet_hours(prefs, now_local):
+        return []
+    sig = sig if sig is not None else signals(user_id, row)
+    marketing_used = _marketing_sent_last_day(user_id)
+    marketing_cap = _marketing_cap_for(user_id)   # ADAPTIVE (ignorers get fewer)
+    seed = (now_local.timetuple().tm_yday + user_id)
+    due = []
+    # Decision engine: evaluate in PRIORITY order so, when a cap bites, the most
+    # relevant notification wins (subscription > reminders > activation >
+    # inactivity > reinforcement > discovery/marketing).
+    for trig in sorted(TRIGGERS, key=lambda t: t.get("priority", 99)):
+        cat = trig["category"]
+        if not pushprefs.category_enabled(prefs, cat):
+            continue
+        if trig["kind"] == "slot" and not force_slots and not _slot_due(trig, now_local):
+            continue
+        try:
+            if not trig["relevant"](sig, now_local):
+                continue
+        except Exception:  # noqa: BLE001 — a bad signal never crashes the tick
+            continue
+        is_marketing = cat in pushprefs.MARKETING_CATEGORIES
+        if is_marketing and (marketing_used + sum(1 for d in due if d["marketing"])) >= marketing_cap:
+            continue
+        link = trig["link_fn"](sig) if "link_fn" in trig else trig.get("link")
+        copy_key = trig["copy_fn"](sig) if "copy_fn" in trig else trig["copy"]
+        dedup_key = f"{trig['key']}:{trig['period'](sig, now_local)}"
+        if _already_handled(user_id, dedup_key):
+            continue
+        ctx = trig.get("ctx", lambda s: {})(sig)
+        ctx.setdefault("name", sig.get("name", ""))
+        msg = pushcopy.pick(copy_key, seed=seed, ctx=ctx)
+        if not msg:
+            continue
+        due.append({"trigger": trig, "dedup_key": dedup_key, "msg": msg,
+                    "category": cat, "link": link, "marketing": is_marketing,
+                    "priority": trig.get("priority", 99)})
+    return due
+
+
+def send_due(user_id: int, due: list[dict], max_per_user: int = 3) -> int:
+    """Claim + send each due notification. Returns the number actually sent."""
+    import push
+    sent = 0
+    for item in due:
+        if sent >= max_per_user:
+            break
+        if not _claim(user_id, item["trigger"], item["dedup_key"], item["msg"], link=item["link"]):
+            continue  # someone else claimed it (restart/concurrent) — never double-send
+        tokens = _tokens_for_user_env(user_id)
+        if not tokens:
+            _finalize(user_id, item["dedup_key"], "skipped", 0, 0, "no device tokens")
+            continue
+        # Include the dedup_key ("d") so the app can report an OPEN back to us on tap.
+        res = push.send_to_tokens(
+            tokens, item["msg"]["title"], item["msg"]["body"],
+            payload_extra={"link": item["link"], "category": item["category"],
+                           "d": item["dedup_key"]},
+            collapse_id=item["trigger"]["key"])
+        delivered = int(res.get("delivered", 0))
+        status = "sent" if delivered > 0 else "failed"
+        _finalize(user_id, item["dedup_key"], status, int(res.get("attempted", 0)), delivered,
+                  f"configured={res.get('configured')}")
+        if delivered > 0:
+            sent += 1
+    return sent
+
+
+def _candidate_user_ids() -> list[int]:
+    """Users with at least one device token in the current environment. Restricted to
+    PUSH_TEST_USER_IDS when that safety list is set."""
+    env = "sandbox" if config.APNS_USE_SANDBOX else "production"
+    with db.cursor() as c:
+        rows = c.execute(
+            "SELECT DISTINCT user_id FROM device_tokens WHERE user_id IS NOT NULL AND environment=?",
+            (env,)).fetchall()
+    ids = [int(r["user_id"]) for r in rows]
+    if config.PUSH_TEST_USER_IDS:
+        ids = [i for i in ids if i in config.PUSH_TEST_USER_IDS]
+    return ids
+
+
+def process_all(max_total: int | None = None) -> dict:
+    """Evaluate all candidate users and send due notifications. Returns a summary."""
+    max_total = max_total if max_total is not None else config.PUSH_MAX_PER_TICK
+    summary = {"users": 0, "sent": 0, "skipped_users": 0}
+    budget = max_total
+    for uid in _candidate_user_ids():
+        if budget <= 0:
+            break
+        summary["users"] += 1
+        try:
+            with db.cursor() as c:
+                row = c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            if not row or not _get(row, "active", 1):
+                summary["skipped_users"] += 1
+                continue
+            due = evaluate_user(uid, row=row)
+            n = send_due(uid, due, max_per_user=min(3, budget))
+            summary["sent"] += n
+            budget -= n
+        except Exception as e:  # noqa: BLE001 — one user's failure never stops the tick
+            print(f"[caloria][push] user {uid} eval error: {e}")
+    return summary
+
+
+def send_test(user_id: int, category: str | None = None) -> dict:
+    """Send ONE sample notification to the CALLER'S OWN devices only — for on-device
+    verification. Bypasses the scheduler, the campaign gate and dedup (so it can be
+    re-run), but obviously can never reach another user. Logs to push_history."""
+    import push
+    cat = category if category in pushprefs.CATEGORIES else "daily_motivation"
+    sample_copy = {
+        "daily_motivation": "daily_motivation", "meal_tracking": "meal_midday",
+        "workout_reminders": "workout_reminder", "streaks_achievements": "streak_milestone",
+        "feature_discovery": "discover_scan", "subscription_retention": "sub_premium_unused",
+    }[cat]
+    link = {"daily_motivation": "home", "meal_tracking": "scan", "workout_reminders": "workout",
+            "streaks_achievements": "journey", "feature_discovery": "scan",
+            "subscription_retention": "coach"}[cat]
+    msg = pushcopy.pick(sample_copy, seed=datetime.datetime.now().microsecond,
+                        ctx={"n": 7, "name": ""})
+    tokens = _tokens_for_user_env(user_id)
+    dedup = f"test:{cat}:{datetime.datetime.utcnow().isoformat()}"
+    with db.cursor() as c:
+        c.execute("INSERT OR IGNORE INTO push_history "
+                  "(user_id, category, trigger_key, dedup_key, title, body, deep_link, status) "
+                  "VALUES (?,?,?,?,?,?,?, 'queued')",
+                  (user_id, cat, "test", dedup, msg["title"], msg["body"], link))
+    if not tokens:
+        _finalize(user_id, dedup, "skipped", 0, 0, "no device tokens")
+        return {"attempted": 0, "delivered": 0, "configured": __import__("apns").sendable(),
+                "note": "no device tokens for this user in the current environment"}
+    res = push.send_to_tokens(tokens, msg["title"], msg["body"],
+                              payload_extra={"link": link, "category": cat, "d": dedup},
+                              collapse_id="test")
+    delivered = int(res.get("delivered", 0))
+    _finalize(user_id, dedup, "sent" if delivered else "failed",
+              int(res.get("attempted", 0)), delivered, f"configured={res.get('configured')}")
+    return {**res, "title": msg["title"], "body": msg["body"], "link": link, "category": cat}
+
+
+def stats(limit: int = 50) -> dict:
+    """Admin delivery + engagement stats from push_history: totals, open rate,
+    per-category breakdown (sent/opened/open-rate), inactivity-recovery, and recent rows.
+    Reports MEASURED data only — never claims improvements."""
+    with db.cursor() as c:
+        totals = c.execute(
+            "SELECT COUNT(*) n, "
+            "SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) sent, "
+            "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) failed, "
+            "SUM(CASE WHEN status='skipped' THEN 1 ELSE 0 END) skipped, "
+            "SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END) opened, "
+            "SUM(attempted) attempted, SUM(delivered) delivered FROM push_history").fetchone()
+        by_cat = c.execute(
+            "SELECT category, "
+            "SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) sent, "
+            "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) failed, "
+            "SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END) opened, "
+            "COUNT(*) n FROM push_history GROUP BY category ORDER BY category").fetchall()
+        # Inactivity recovery: of re-engagement pushes sent, how many were opened
+        # (a measured proxy for recovery; true activity-after is computed live elsewhere).
+        reng = c.execute(
+            "SELECT COUNT(*) sent, SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END) opened "
+            "FROM push_history WHERE trigger_key='reengage' AND status='sent'").fetchone()
+        recent = c.execute(
+            "SELECT user_id, category, trigger_key, title, status, attempted, delivered, "
+            "opened_at, created_at, sent_at FROM push_history ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    def rate(opened, sent):
+        return round(100.0 * opened / sent, 1) if sent else None
+
+    t = {k: (totals[k] or 0) for k in ("n", "sent", "failed", "skipped", "opened", "attempted", "delivered")} if totals else {}
+    return {
+        "configured": __import__("apns").sendable(),
+        "campaigns_enabled": config.PUSH_CAMPAIGNS_ENABLED,
+        "test_user_ids": sorted(config.PUSH_TEST_USER_IDS),
+        "totals": t,
+        "open_rate_pct": rate(t.get("opened", 0), t.get("sent", 0)) if t else None,
+        "by_category": [{"category": r["category"], "sent": r["sent"] or 0, "failed": r["failed"] or 0,
+                         "opened": r["opened"] or 0, "total": r["n"],
+                         "open_rate_pct": rate(r["opened"] or 0, r["sent"] or 0)} for r in by_cat],
+        "reengagement": {"sent": (reng["sent"] or 0) if reng else 0,
+                         "opened": (reng["opened"] or 0) if reng else 0,
+                         "recovery_rate_pct": rate((reng["opened"] or 0) if reng else 0,
+                                                   (reng["sent"] or 0) if reng else 0)},
+        "recent": [dict(r) for r in recent],
+    }
+
+
+# ---------------------------------------------------------------------------
+# DEBUG / TEST HARNESS — on-device verification WITHOUT waiting or mutating data.
+# Every function here targets ONLY the caller's own device tokens, bypasses the
+# campaign gate + dedup (so a scenario can be re-fired), and NEVER writes to
+# meals/users/subscription rows — it only synthesizes a signals dict and logs to
+# the push_history dev table. The server restricts these to admin / test users.
+# ---------------------------------------------------------------------------
+def _trigger_by_key(key: str):
+    for t in TRIGGERS:
+        if t["key"] == key:
+            return t
+    return None
+
+
+def _tier_for_days(d: int):
+    if d == 1:
+        return "24h"
+    if 3 <= d < 7:
+        return "3d"
+    if 7 <= d < 14:
+        return "7d"
+    if d >= 14:
+        return "14d"
+    return None
+
+
+# trigger_key -> signal overrides that make exactly that trigger relevant.
+_SCENARIO_SIG = {
+    "welcome":               {"account_age_days": 0, "onboarded": True},
+    "incomplete_onboarding": {"onboarded": False, "account_age_days": 1},
+    "activate_first_meal":   {"onboarded": True, "meals_total": 0, "account_age_days": 1},
+    "activate_workout_plan": {"onboarded": True, "has_workout_plan": False, "account_age_days": 2},
+    "meal_midday":           {"meal_today": False, "meals_total": 3},
+    "meal_evening":          {"meal_today": False, "checkin_today": False, "meals_total": 3},
+    "workout_reminder":      {"has_workout_plan": True, "workout_today": False},
+    "workout_completed":     {"workout_today": True},
+    "first_meal":            {"first_meal_today": True},
+    "first_coach":           {"first_coach_today": True},
+    "streak_milestone":      {"streak": 7},
+    "welcome_back":          {"active_today": True, "return_gap": 7},
+    "achievement":           {"achievements_today": ["streak_week"]},
+    "trial_ending":          {"is_trial": True, "status": "trialing", "trial_days_left": 1},
+    "sub_new_subscriber":    {"premium": True, "subscriber_age_days": 0},
+    "sub_inactive":          {"premium": True, "canceled": False, "days_inactive": 8},
+    "sub_premium_unused":    {"premium": True, "canceled": False, "account_age_days": 3,
+                              "used_coach": False, "used_scan": False},
+    "sub_trial":             {"is_trial": True, "status": "trialing", "used_scan": False, "used_coach": False},
+    "discover_scan":         {"used_scan": False, "account_age_days": 1, "onboarded": True},
+    "discover_coach":        {"used_coach": False, "account_age_days": 2, "onboarded": True},
+    "daily_motivation":      {},
+    "reengage":              {},  # driven by the `days` argument
+}
+
+
+def debug_scenarios() -> list:
+    """Every fireable trigger key (one per notification type)."""
+    return [t["key"] for t in TRIGGERS]
+
+
+def _send_one(user_id: int, trig: dict, copy_key: str, link, ctx: dict, seed: int) -> dict:
+    """Build + send one message to the caller's own tokens; log to push_history."""
+    import push
+    ctx = dict(ctx or {})
+    ctx.setdefault("name", "")
+    msg = pushcopy.pick(copy_key, seed=seed, ctx=ctx)
+    if not msg:
+        return {"error": f"no copy for '{copy_key}'", "delivered": 0, "attempted": 0}
+    dedup = f"dbg:{trig['key']}:{datetime.datetime.utcnow().isoformat()}"  # unique → re-fires freely
+    with db.cursor() as c:
+        c.execute("INSERT OR IGNORE INTO push_history "
+                  "(user_id, category, trigger_key, dedup_key, title, body, deep_link, status) "
+                  "VALUES (?,?,?,?,?,?,?, 'queued')",
+                  (user_id, trig["category"], trig["key"], dedup, msg["title"], msg["body"], link))
+    tokens = _tokens_for_user_env(user_id)
+    if not tokens:
+        _finalize(user_id, dedup, "skipped", 0, 0, "no device tokens")
+        return {"delivered": 0, "attempted": 0, "title": msg["title"], "body": msg["body"],
+                "link": link, "note": "no device tokens for this user in the current APNs env"}
+    res = push.send_to_tokens(tokens, msg["title"], msg["body"],
+                              payload_extra={"link": link, "category": trig["category"], "d": dedup},
+                              collapse_id=trig["key"])
+    delivered = int(res.get("delivered", 0))
+    _finalize(user_id, dedup, "sent" if delivered else "failed",
+              int(res.get("attempted", 0)), delivered, f"configured={res.get('configured')}")
+    return {"delivered": delivered, "attempted": int(res.get("attempted", 0)),
+            "title": msg["title"], "body": msg["body"], "link": link,
+            "configured": res.get("configured"), "dedup_key": dedup}
+
+
+def debug_fire(user_id: int, trigger_key: str, days=None, respect_quiet: bool = False) -> dict:
+    """Fire ONE named trigger to the caller's own device NOW. Synthesizes the signals
+    that make that trigger relevant; never mutates real data. Returns the relevance +
+    quiet-hours state + the exact title/body/deep-link delivered."""
+    trig = _trigger_by_key(trigger_key)
+    if trig is None:
+        return {"error": "unknown trigger", "available": debug_scenarios()}
+    prefs = pushprefs.get(user_id)
+    now_local = pushprefs.local_now(prefs)
+    in_quiet = pushprefs.in_quiet_hours(prefs, now_local)
+    sig = dict(signals(user_id))
+    sig.update(_SCENARIO_SIG.get(trigger_key, {}))
+    if trigger_key == "reengage":
+        d = int(days if days is not None else 7)
+        sig.update({"days_inactive": d, "reengage_tier": _tier_for_days(d),
+                    "reengage_episode": f"dbg{d}", "active_today": False})
+    try:
+        relevant = bool(trig["relevant"](sig, now_local))
+    except Exception:  # noqa: BLE001
+        relevant = False
+    out = {"trigger": trigger_key, "category": trig["category"], "relevant": relevant,
+           "in_quiet_hours": in_quiet, "sent": False}
+    if respect_quiet and in_quiet:
+        out["note"] = "suppressed: quiet hours"
+        return out
+    link = trig["link_fn"](sig) if "link_fn" in trig else trig.get("link")
+    copy_key = trig["copy_fn"](sig) if "copy_fn" in trig else trig["copy"]
+    ctx = trig.get("ctx", lambda s: {})(sig)
+    res = _send_one(user_id, trig, copy_key, link, ctx, seed=(now_local.microsecond or user_id))
+    out.update(res)
+    out["sent"] = res.get("delivered", 0) > 0
+    return out
+
+
+def debug_simulate(user_id: int, days: int, respect_quiet: bool = True) -> dict:
+    """Simulate N days of inactivity (days<=0 = active today) and run the REAL decision
+    engine end-to-end, sending whatever is due to the caller's own device. Proves tier
+    escalation (24h/3d/7d/14d) and that becoming active STOPS re-engagement. Never
+    mutates real data."""
+    prefs = pushprefs.get(user_id)
+    now_local = pushprefs.local_now(prefs)
+    in_quiet = pushprefs.in_quiet_hours(prefs, now_local)
+    sig = dict(signals(user_id))
+    d = int(days)
+    if d <= 0:  # user is active again → the inactivity sequence must stop
+        sig.update({"days_inactive": 0, "reengage_tier": None, "active_today": True, "return_gap": 0})
+    else:
+        sig.update({"days_inactive": d, "reengage_tier": _tier_for_days(d),
+                    "reengage_episode": f"dbg{d}:{now_local.date().isoformat()}",
+                    "active_today": False, "meal_today": False, "checkin_today": False,
+                    "workout_today": False})
+    eval_prefs = prefs
+    if not respect_quiet and in_quiet:  # neutralize the quiet gate for this evaluation only
+        eval_prefs = {**prefs, "quiet_start": 0, "quiet_end": 0}
+    due = evaluate_user(user_id, now_local=now_local, prefs=eval_prefs, sig=sig)
+    chosen = [{"trigger": x["trigger"]["key"], "category": x["category"], "priority": x["priority"],
+               "title": x["msg"]["title"], "body": x["msg"]["body"]} for x in due]
+    result = {"simulated_days_inactive": d, "reengage_tier": sig["reengage_tier"],
+              "in_quiet_hours": in_quiet, "due": chosen, "sent": 0}
+    if respect_quiet and in_quiet:
+        result["note"] = "evaluated but NOT sent: quiet hours"
+        return result
+    result["sent"] = send_due(user_id, due)
+    return result
+
+
+def debug_reset(user_id: int) -> dict:
+    """Clear the caller's OWN push_history so triggers/tiers can re-fire during testing.
+    Only ever deletes rows for this one user."""
+    with db.cursor() as c:
+        cur = c.execute("DELETE FROM push_history WHERE user_id=?", (user_id,))
+    return {"ok": True, "deleted": cur.rowcount}
+
+
+def run_scheduler(interval_seconds: int | None = None):
+    """Daemon loop — only auto-sends when config.push_campaigns_ready()."""
+    import time
+    interval = interval_seconds if interval_seconds is not None else config.PUSH_TICK_SECONDS
+    while True:
+        try:
+            if config.push_campaigns_ready():
+                result = process_all()
+                if result.get("sent"):
+                    print(f"[caloria][push] tick sent {result}")
+        except Exception as e:  # noqa: BLE001
+            print(f"[caloria][push] scheduler error: {e}")
+        time.sleep(interval)

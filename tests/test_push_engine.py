@@ -1,0 +1,389 @@
+"""Tests for the automated push retention engine (pushengine + pushprefs + pushcopy).
+
+No real APNs: push.send_to_tokens is monkeypatched to record calls. Uses a temp DB.
+Run: python3 tests/test_push_engine.py
+"""
+import datetime
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+os.environ["CALORIA_DB"] = os.path.join(tempfile.mkdtemp(), "pushtest.db")
+os.environ.setdefault("PUSH_DEFAULT_TZ", "America/New_York")
+os.environ["PUSH_MAX_MARKETING_PER_DAY"] = "2"
+
+import db  # noqa: E402
+
+db.init_db()
+
+import config  # noqa: E402
+import pushcopy  # noqa: E402
+import pushengine  # noqa: E402
+import pushprefs  # noqa: E402
+import push  # noqa: E402
+import workout  # noqa: E402
+
+workout._ensure_table()
+with db.cursor() as c:
+    c.execute("""CREATE TABLE IF NOT EXISTS coach_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, content TEXT,
+        image TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+
+_passed = _failed = 0
+
+
+def ok(cond, label):
+    global _passed, _failed
+    if cond:
+        _passed += 1
+        print(f"  \033[92mPASS\033[0m {label}")
+    else:
+        _failed += 1
+        print(f"  \033[91mFAIL\033[0m {label}")
+
+
+# Capture sends instead of hitting Apple.
+_sent = []
+
+
+def _fake_send(tokens, title, body, payload_extra=None, collapse_id=None):
+    _sent.append({"tokens": list(tokens), "title": title, "body": body,
+                  "link": (payload_extra or {}).get("link"), "collapse": collapse_id})
+    return {"attempted": len(tokens), "delivered": len(tokens), "pruned": 0, "configured": True}
+
+
+push.send_to_tokens = _fake_send
+
+
+def mk_user(email, **cols):
+    with db.cursor() as c:
+        c.execute("INSERT INTO users (email, name, pw_salt, pw_hash, plan) VALUES (?,?,?,?,?)",
+                  (email, cols.get("name", "Bestie"), "s", "h", cols.get("plan", "premium")))
+        uid = c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()["id"]
+        for k, v in cols.items():
+            if k in ("name", "plan"):
+                continue
+            try:
+                c.execute(f"UPDATE users SET {k}=? WHERE id=?", (v, uid))
+            except Exception:
+                pass
+    # a sandbox device token so the user is a candidate
+    push.register_token("t" * 40 + str(uid).zfill(4), uid, environment="sandbox")
+    return uid
+
+
+def noon(prefs):
+    tz = pushprefs.tzinfo_for(prefs)
+    return datetime.datetime.now(tz).replace(hour=12, minute=45, second=0, microsecond=0)
+
+
+TODAY = datetime.date.today().isoformat()
+YESTERDAY = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+OLD = (datetime.date.today() - datetime.timedelta(days=10)).isoformat()
+
+
+def add_meal(uid, when):
+    with db.cursor() as c:
+        c.execute("INSERT INTO meals (user_id, name, data_json, created_at) VALUES (?,?,?,?)",
+                  (uid, "meal", "{}", when + " 12:00:00"))
+
+# ---- copy: every trigger has >=1 variant, marketing ones >=2 ------------------
+missing = [t["key"] for t in pushengine.TRIGGERS
+           if "copy" in t and not pushcopy.variations(t["copy"])]
+# dynamic-copy triggers (reengage) must resolve to real copy for every flavor/tier
+dyn_keys = ["reengage_24h", "reengage_3d", "reengage_7d", "reengage_14d",
+            "reengage_workout", "reengage_meal", "reengage_coach", "reengage_scan"]
+missing += [k for k in dyn_keys if not pushcopy.variations(k)]
+ok(not missing, f"1 every trigger/variant has copy (missing: {missing})")
+ok(all(len(pushcopy.variations(k)) >= 2 for k in
+       ("daily_motivation", "discover_scan", "sub_premium_unused", "reengage_7d")),
+   "2 marketing categories have multiple variations")
+
+# ---- quiet hours blocks everything -------------------------------------------
+u = mk_user("quiet@t.co", created_at=OLD, profile_json='{"a":1}')
+pr = pushprefs.get(u)
+mid = pushprefs.local_now(pr).replace(hour=3, minute=0)  # inside default quiet 21->8
+ok(pushengine.evaluate_user(u, now_local=mid) == [], "3 quiet hours → nothing due")
+
+# ---- meal_midday (reminder for an established logger): due when nothing today ---
+u = mk_user("meal@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+add_meal(u, YESTERDAY)   # established logger (meals_total > 0)
+pr = pushprefs.get(u)
+due = pushengine.evaluate_user(u, now_local=noon(pr))
+ok(any(d["trigger"]["key"] == "meal_midday" for d in due), "4 meal_midday due when no meal today")
+add_meal(u, TODAY)
+due = pushengine.evaluate_user(u, now_local=noon(pr))
+ok(not any(d["trigger"]["key"] == "meal_midday" for d in due), "5 meal_midday suppressed after logging")
+
+# ---- workout reminder: only with a plan + not done; never after completion ----
+u = mk_user("wo@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+pr = pushprefs.get(u)
+evening = pushprefs.local_now(pr).replace(hour=17, minute=45)
+due = pushengine.evaluate_user(u, now_local=evening)
+ok(not any(d["trigger"]["key"] == "workout_reminder" for d in due), "6 no workout reminder without a plan")
+with db.cursor() as c:
+    c.execute("INSERT INTO active_workout (user_id, data_json) VALUES (?,?)", (u, "{}"))
+due = pushengine.evaluate_user(u, now_local=evening)
+ok(any(d["trigger"]["key"] == "workout_reminder" for d in due), "7 workout reminder with a plan + not done")
+with db.cursor() as c:
+    c.execute("INSERT INTO workout_completions (user_id, date) VALUES (?,?)", (u, TODAY))
+due = pushengine.evaluate_user(u, now_local=evening)
+ok(not any(d["trigger"]["key"] == "workout_reminder" for d in due),
+   "8 workout reminder NEVER after completion")
+ok(any(d["trigger"]["key"] == "workout_completed" for d in due),
+   "9 workout_completed celebration fires after completion")
+
+# ---- feature discovery suppressed once feature used --------------------------
+u = mk_user("disc@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=0)
+pr = pushprefs.get(u)
+mid_day = pushprefs.local_now(pr).replace(hour=14, minute=0)
+due = pushengine.evaluate_user(u, now_local=mid_day)
+ok(any(d["trigger"]["key"] == "discover_scan" for d in due), "10 discover_scan when never scanned")
+u2 = mk_user("disc2@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=3)
+due = pushengine.evaluate_user(u2, now_local=mid_day)
+ok(not any(d["trigger"]["key"] == "discover_scan" for d in due), "11 discover_scan suppressed after a scan")
+
+# ---- streak milestone --------------------------------------------------------
+u = mk_user("streak@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+with db.cursor() as c:
+    for i in range(3):  # today, -1, -2  → streak 3
+        d = (datetime.date.today() - datetime.timedelta(days=i)).isoformat()
+        c.execute("INSERT INTO daily_rituals (user_id, date, energy) VALUES (?,?,?)", (u, d, "Good"))
+pr = pushprefs.get(u)
+due = pushengine.evaluate_user(u, now_local=pushprefs.local_now(pr).replace(hour=14))
+ok(any(d["trigger"]["key"] == "streak_milestone" and "3" in (d["msg"]["title"] + d["msg"]["body"])
+       for d in due), "12 streak_milestone at 3 days")
+
+# ---- subscription filtering: sub_trial relevance only when trialing ----------
+# Tested at the trigger-relevance level (independent of the marketing cap).
+_sub_trial = next(t for t in pushengine.TRIGGERS if t["key"] == "sub_trial")
+u = mk_user("trial@t.co", created_at=OLD, profile_json='{"a":1}', subscription_status="trialing",
+            scans_used=0)
+_dt = pushprefs.local_now(pushprefs.get(u)).replace(hour=14)
+ok(_sub_trial["relevant"](pushengine.signals(u), _dt), "13 sub_trial relevant for a trialing user")
+u2 = mk_user("active@t.co", created_at=OLD, profile_json='{"a":1}', subscription_status="active",
+             scans_used=5)
+ok(not _sub_trial["relevant"](pushengine.signals(u2), _dt), "14 sub_trial not for a non-trial user")
+
+# ---- category toggle off ------------------------------------------------------
+u = mk_user("toggle@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+pushprefs.set_prefs(u, {"meal_tracking": 0})
+pr = pushprefs.get(u)
+due = pushengine.evaluate_user(u, now_local=noon(pr))
+ok(not any(d["category"] == "meal_tracking" for d in due), "15 meal_tracking off → no meal pushes")
+
+# ---- marketing cap ------------------------------------------------------------
+u = mk_user("cap@t.co", created_at=OLD, profile_json='{"a":0}', scans_used=0)
+# not onboarded so discover_* won't fire; create many marketing-eligible by inactivity
+with db.cursor() as c:
+    c.execute("UPDATE users SET profile_json=? WHERE id=?", ('{"a":1}', u))
+pr = pushprefs.get(u)
+dt = pushprefs.local_now(pr).replace(hour=9, minute=0)  # morning slot + others
+due = pushengine.evaluate_user(u, now_local=dt)
+mk = [d for d in due if d["marketing"]]
+ok(len(mk) <= config.PUSH_MAX_MARKETING_PER_DAY, f"16 marketing cap respected in one eval ({len(mk)})")
+
+# ---- idempotency: send twice → only one actual send --------------------------
+_sent.clear()
+u = mk_user("idem@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+add_meal(u, YESTERDAY)   # established logger → meal_midday fires at noon
+pr = pushprefs.get(u)
+dt = noon(pr)
+due1 = pushengine.evaluate_user(u, now_local=dt)
+n1 = pushengine.send_due(u, due1)
+due2 = pushengine.evaluate_user(u, now_local=dt)  # same period
+n2 = pushengine.send_due(u, due2)
+ok(n1 >= 1 and n2 == 0, f"17 idempotent: first send {n1}, duplicate send {n2}")
+midday_sends = [s for s in _sent if s["link"] == "scan"]
+ok(len(midday_sends) >= 1, "18 send carried the deep link (scan)")
+
+# ---- test-user restriction ----------------------------------------------------
+config.PUSH_TEST_USER_IDS = {u}
+cands = pushengine._candidate_user_ids()
+ok(cands == [u], f"19 PUSH_TEST_USER_IDS restricts candidates to test users ({cands})")
+config.PUSH_TEST_USER_IDS = set()
+
+# ---- process_all respects the gate (disabled → nothing) -----------------------
+_sent.clear()
+config.PUSH_CAMPAIGNS_ENABLED = False
+# run_scheduler gate uses push_campaigns_ready(); process_all itself always runs,
+# but the scheduler only calls it when ready. Verify the ready() gate is False here.
+ok(config.push_campaigns_ready() is False, "20 push_campaigns_ready() False when disabled")
+
+# ===========================================================================
+# Re-engagement engine extension
+# ===========================================================================
+def mk_inactive(email, last_active_days_ago, **cols):
+    u = mk_user(email, created_at=OLD, profile_json='{"a":1}', **cols)
+    d = (datetime.date.today() - datetime.timedelta(days=last_active_days_ago)).isoformat()
+    with db.cursor() as c:
+        c.execute("INSERT INTO daily_rituals (user_id, date, energy) VALUES (?,?,?)", (u, d, "Good"))
+    return u
+
+
+def reengage_item(uid):
+    pr = pushprefs.get(uid)
+    due = pushengine.evaluate_user(uid, now_local=pushprefs.local_now(pr).replace(hour=14))
+    return next((d for d in due if d["trigger"]["key"] == "reengage"), None)
+
+
+# ---- inactivity tiers 24h / 3d / 7d / 14d ------------------------------------
+u1 = mk_inactive("in1@t.co", 1, scans_used=1)
+it = reengage_item(u1)
+ok(it is not None and "24h" in it["dedup_key"], "21 inactivity tier 24h at 1 day")
+u3 = mk_inactive("in3@t.co", 4, scans_used=1)
+ok((reengage_item(u3) or {}).get("dedup_key", "").startswith("reengage:3d"), "22 tier 3d at 4 days")
+u7 = mk_inactive("in7@t.co", 9, scans_used=1)
+ok((reengage_item(u7) or {}).get("dedup_key", "").startswith("reengage:7d"), "23 tier 7d at 9 days")
+u14 = mk_inactive("in14@t.co", 20, scans_used=1)
+ok((reengage_item(u14) or {}).get("dedup_key", "").startswith("reengage:14d"), "24 tier 14d at 20 days")
+
+# day-2 gap sends nothing (between 24h and 3d tiers)
+u2gap = mk_inactive("in2@t.co", 2, scans_used=1)
+ok(reengage_item(u2gap) is None, "25 no inactivity push on day 2 (between tiers)")
+
+# ---- one per episode: after sending, the SAME tier/episode won't resend -------
+pr = pushprefs.get(u7)
+due = pushengine.evaluate_user(u7, now_local=pushprefs.local_now(pr).replace(hour=14))
+n = pushengine.send_due(u7, due)
+due2 = pushengine.evaluate_user(u7, now_local=pushprefs.local_now(pr).replace(hour=14))
+ok(n >= 1 and not any(d["trigger"]["key"] == "reengage" for d in due2),
+   "26 inactivity: one message per tier/episode (no repeat)")
+
+# ---- reset on return: active today → no inactivity; welcome_back fires --------
+with db.cursor() as c:
+    c.execute("INSERT INTO daily_rituals (user_id, date, energy) VALUES (?,?,?)", (u7, TODAY, "Good"))
+pr = pushprefs.get(u7)
+due = pushengine.evaluate_user(u7, now_local=pushprefs.local_now(pr).replace(hour=14))
+ok(not any(d["trigger"]["key"] == "reengage" for d in due), "27 return resets inactivity (no stale push)")
+ok(any(d["trigger"]["key"] == "welcome_back" for d in due), "28 welcome_back fires on return after a gap")
+
+# ---- personalized re-engagement by dominant behavior -------------------------
+uw = mk_inactive("rew@t.co", 9, scans_used=1)
+with db.cursor() as c:
+    c.execute("INSERT INTO workout_completions (user_id, date) VALUES (?,?)",
+              (uw, (datetime.date.today() - datetime.timedelta(days=9)).isoformat()))
+it = reengage_item(uw)
+ok(it is not None and it["link"] == "workout", "29 re-engagement personalized → workout link for an ex-exerciser")
+um = mk_inactive("rem@t.co", 9, scans_used=1)
+add_meal(um, (datetime.date.today() - datetime.timedelta(days=9)).isoformat())
+it = reengage_item(um)
+ok(it is not None and it["link"] == "scan", "30 re-engagement personalized → meal/scan link for a logger")
+
+# ---- new-user activation: first meal + no workout plan -----------------------
+ua = mk_user("act@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=0)
+pr = pushprefs.get(ua)
+due = pushengine.evaluate_user(ua, now_local=pushprefs.local_now(pr).replace(hour=14))
+ok(any(d["trigger"]["key"] == "activate_first_meal" for d in due), "31 activate_first_meal when never logged")
+ok(any(d["trigger"]["key"] == "activate_workout_plan" for d in due), "32 activate_workout_plan when no plan")
+
+# ---- positive reinforcement: first meal + first coach ------------------------
+uf = mk_user("firstmeal@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+add_meal(uf, TODAY)  # their only meal, logged today
+pr = pushprefs.get(uf)
+due = pushengine.evaluate_user(uf, now_local=pushprefs.local_now(pr).replace(hour=14))
+ok(any(d["trigger"]["key"] == "first_meal" for d in due), "33 first_meal celebration on first-ever meal")
+uc = mk_user("firstcoach@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+with db.cursor() as c:
+    c.execute("INSERT INTO coach_messages (user_id, role, content, created_at) VALUES (?,?,?,?)",
+              (uc, "user", "hi", TODAY + " 10:00:00"))
+due = pushengine.evaluate_user(uc, now_local=pushprefs.local_now(pr).replace(hour=14))
+ok(any(d["trigger"]["key"] == "first_coach" for d in due), "34 first_coach celebration on first interaction")
+
+# ---- trial expiration reminder (real timestamp only) -------------------------
+ut = mk_user("trialend@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1,
+             subscription_status="trialing", iap_expires_at=TODAY)
+pr = pushprefs.get(ut)
+due = pushengine.evaluate_user(ut, now_local=pushprefs.local_now(pr).replace(hour=14))
+ok(any(d["trigger"]["key"] == "trial_ending" for d in due), "35 trial_ending when trial ends within 1 day")
+ut2 = mk_user("trialfar@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1,
+              subscription_status="trialing",
+              iap_expires_at=(datetime.date.today() + datetime.timedelta(days=10)).isoformat())
+due = pushengine.evaluate_user(ut2, now_local=pushprefs.local_now(pr).replace(hour=14))
+ok(not any(d["trigger"]["key"] == "trial_ending" for d in due), "36 no trial_ending when far from expiry")
+
+# ---- decision engine priority: subscription info outranks marketing ----------
+due_sorted = pushengine.evaluate_user(ut, now_local=pushprefs.local_now(pr).replace(hour=9))
+if due_sorted:
+    prios = [d["priority"] for d in due_sorted]
+    ok(prios == sorted(prios), "37 due list is priority-ordered (most relevant first)")
+else:
+    ok(False, "37 due list present")
+
+# ---- adaptive: a chronic ignorer gets marketing throttled --------------------
+ug = mk_user("ignore@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+with db.cursor() as c:
+    for i in range(8):  # 8 marketing sends, none opened, within 14d
+        c.execute("INSERT INTO push_history (user_id, category, trigger_key, dedup_key, "
+                  "title, body, status, created_at) VALUES (?,?,?,?,?,?, 'sent', datetime('now'))",
+                  (ug, "daily_motivation", "daily_motivation", f"old{i}", "t", "b"))
+ok(pushengine._marketing_cap_for(ug) == 1, "38 adaptive: >=6 marketing, 0 opens → cap throttled to 1")
+# opening one resets to the normal cap
+with db.cursor() as c:
+    c.execute("UPDATE push_history SET opened_at=datetime('now') WHERE user_id=? AND dedup_key='old0'", (ug,))
+ok(pushengine._marketing_cap_for(ug) == config.PUSH_MAX_MARKETING_PER_DAY,
+   "39 adaptive: an open resets the marketing cap")
+
+# ---- mark_opened + analytics open rate ---------------------------------------
+_sent.clear()
+uo = mk_user("opened@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+add_meal(uo, YESTERDAY)
+pr = pushprefs.get(uo)
+due = pushengine.evaluate_user(uo, now_local=noon(pr))
+pushengine.send_due(uo, due)
+dk = next(d["dedup_key"] for d in due if d["trigger"]["key"] == "meal_midday")
+ok(pushengine.mark_opened(uo, dk) is True, "40 mark_opened records a tap")
+ok(pushengine.mark_opened(uo, dk) is False, "41 mark_opened is idempotent")
+st = pushengine.stats()
+ok(st["totals"]["opened"] >= 1 and st["open_rate_pct"] is not None, "42 stats expose opens + open rate")
+ok(any(c["category"] == "meal_tracking" and c["opened"] >= 1 for c in st["by_category"]),
+   "43 stats open counts are per-category")
+
+# ---- DEBUG / TEST HARNESS (on-device verification helpers) -------------------
+scen = pushengine.debug_scenarios()
+ok(isinstance(scen, list) and "reengage" in scen and "welcome" in scen,
+   "44 debug_scenarios lists every fireable trigger")
+
+_sent.clear()
+ud = mk_user("debugfire@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+r = pushengine.debug_fire(ud, "welcome")
+ok(r.get("sent") and r.get("delivered", 0) > 0 and len(_sent) == 1,
+   "45 debug_fire sends ONE push for a named trigger")
+
+_sent.clear()
+r = pushengine.debug_fire(ud, "reengage", days=14)
+ok(r.get("relevant") and r.get("sent") and r.get("category") == "daily_motivation",
+   "46 debug_fire('reengage', days=14) fires the 14-day re-engagement")
+
+# quiet-hours suppression (deterministic via monkeypatch)
+_orig_quiet = pushprefs.in_quiet_hours
+pushprefs.in_quiet_hours = lambda prefs, dt: True
+_sent.clear()
+rq = pushengine.debug_fire(ud, "welcome", respect_quiet=True)
+ok(rq.get("in_quiet_hours") and not rq.get("sent") and len(_sent) == 0,
+   "47 debug_fire respects quiet hours when asked (no send)")
+pushprefs.in_quiet_hours = _orig_quiet
+
+# simulate inactivity end-to-end (fresh history so the earlier debug sends don't
+# consume today's marketing cap — the cap itself is covered by tests 37-39)
+pushengine.debug_reset(ud)
+_sent.clear()
+sim = pushengine.debug_simulate(ud, 14, respect_quiet=False)
+ok(sim["reengage_tier"] == "14d" and any(d["trigger"] == "reengage" for d in sim["due"]) and sim["sent"] >= 1,
+   "48 debug_simulate(14) escalates to the 14-day tier and sends")
+
+# becoming active again STOPS the inactivity sequence
+sim0 = pushengine.debug_simulate(ud, 0, respect_quiet=False)
+ok(sim0["reengage_tier"] is None and not any(d["trigger"] == "reengage" for d in sim0["due"]),
+   "49 debug_simulate(0)=active-again → re-engagement stops")
+
+# reset clears only the caller's history
+pushengine.debug_reset(ud)
+with db.cursor() as c:
+    n_hist = c.execute("SELECT COUNT(*) n FROM push_history WHERE user_id=?", (ud,)).fetchone()["n"]
+ok(n_hist == 0, "50 debug_reset clears the caller's push_history")
+
+print(f"\n{_passed} passed, {_failed} failed")
+sys.exit(1 if _failed else 0)
