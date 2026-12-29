@@ -371,7 +371,7 @@ pushprefs.in_quiet_hours = _orig_quiet
 pushengine.debug_reset(ud)
 _sent.clear()
 sim = pushengine.debug_simulate(ud, 14, respect_quiet=False)
-ok(sim["reengage_tier"] == "14d" and any(d["trigger"] == "reengage" for d in sim["due"]) and sim["sent"] >= 1,
+ok(sim["reengage_tier"] == "14d" and any(d["trigger"] == "reengage" for d in sim["due"]) and sim["sent_count"] >= 1,
    "48 debug_simulate(14) escalates to the 14-day tier and sends")
 
 # becoming active again STOPS the inactivity sequence

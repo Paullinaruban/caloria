@@ -813,11 +813,13 @@ def debug_simulate(user_id: int, days: int, respect_quiet: bool = True) -> dict:
     chosen = [{"trigger": x["trigger"]["key"], "category": x["category"], "priority": x["priority"],
                "title": x["msg"]["title"], "body": x["msg"]["body"]} for x in due]
     result = {"simulated_days_inactive": d, "reengage_tier": sig["reengage_tier"],
-              "in_quiet_hours": in_quiet, "due": chosen, "sent": 0}
+              "in_quiet_hours": in_quiet, "due": chosen, "sent": False, "sent_count": 0}
     if respect_quiet and in_quiet:
         result["note"] = "evaluated but NOT sent: quiet hours"
         return result
-    result["sent"] = send_due(user_id, due)
+    n = send_due(user_id, due)
+    result["sent_count"] = n
+    result["sent"] = n > 0
     return result
 
 
