@@ -210,6 +210,18 @@ def init_db() -> None:
                 PRIMARY KEY (user_id, key)
             )"""
         )
+        # APNs device tokens for user-facing push. One row per device token; a token
+        # is unique (re-registering updates its user/environment/timestamp).
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS device_tokens (
+                token       TEXT PRIMARY KEY,
+                user_id     INTEGER,
+                platform    TEXT NOT NULL DEFAULT 'ios',
+                environment TEXT NOT NULL DEFAULT 'sandbox',
+                updated_at  TEXT DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id)")
         # Retention-email log — dedupes sends (one per user/type/period).
         c.execute(
             """CREATE TABLE IF NOT EXISTS email_log (

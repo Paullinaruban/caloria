@@ -13,3 +13,8 @@ Pillow==11.3.0
 # backend cryptographically verifies an iOS purchase before granting Premium. Ships
 # prebuilt manylinux wheels (no compilation), like Pillow.
 cryptography==43.0.3
+
+# Apple Push Notifications (apns.py) REQUIRE HTTP/2, which Python's stdlib urllib
+# cannot speak. httpx with the h2 extra provides an HTTP/2 client (pure-Python
+# wheels: h2/hpack/hyperframe — no compilation). Used ONLY to POST to Apple's APNs.
+httpx[http2]==0.27.2

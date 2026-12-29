@@ -18,6 +18,7 @@ import account
 import admin
 import appauth
 import appstore
+import push
 import aicost
 import auth
 import insights
@@ -250,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
         # NATIVE iOS onboarding (verify-first). App-gated inside the handlers by the
         # X-Caloria-App secret; no Turnstile. The website flow is untouched.
         "/api/app/verify/start", "/api/app/verify/check", "/api/app/register",
-        "/api/app/login", "/api/app/iap/grant",
+        "/api/app/login", "/api/app/iap/grant", "/api/app/push/register",
         # Winter Arc one-click product-announcement unsubscribe (token-based).
         "/api/winterarc/unsubscribe",
         # Recovery/marketing one-click unsubscribe (token-based, public).
@@ -776,6 +777,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/app/register": self._app_register,
             "/api/app/login": self._app_login,
             "/api/app/iap/grant": self._app_iap_grant,
+            "/api/app/push/register": self._app_push_register,
             "/api/analyze": self._analyze,
             "/api/correct": self._correct,
             "/api/meals": self._save_meal,
@@ -1241,6 +1243,19 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             print(f"[caloria][iap] wheel redeem bookkeeping failed: {e}")
         self._send(200, res)
+
+    def _app_push_register(self, data):
+        """Register/refresh an APNs device token (app-gated). Works pre-login (token is
+        bound to the user when one is signed in, else stored unbound). Idempotent."""
+        if not self._app_gate():
+            return
+        token = str(data.get("token", "")).strip()
+        env = str(data.get("environment", "sandbox")).strip().lower()
+        u = self._user()   # optional — no 401 if signed out
+        ok = push.register_token(token, (u["id"] if u else None), environment=env)
+        if not ok:
+            return self._send(400, {"error": "Invalid device token."})
+        self._send(200, {"ok": True})
 
     def _appstore_notifications(self, data):
         """App Store Server Notifications V2 (PUBLIC). Apple POSTs {signedPayload};

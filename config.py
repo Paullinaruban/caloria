@@ -776,3 +776,31 @@ def winter_arc_public() -> dict:
         "days": WINTER_ARC_DAYS,
         "version": WINTER_ARC_VERSION,
     }
+
+
+# --- Apple Push Notifications (APNs) — USER-FACING push (distinct from App Store
+# Server Notifications V2, which are IAP webhooks). Token-based auth with a .p8 key.
+APNS_KEY_ID   = os.environ.get("APNS_KEY_ID", "").strip()       # 10-char Key ID from Apple Developer → Keys
+APNS_TEAM_ID  = os.environ.get("APNS_TEAM_ID", "").strip()      # 10-char Apple Developer Team ID
+APNS_BUNDLE_ID = os.environ.get("APNS_BUNDLE_ID", "com.caloriaclub.app").strip()  # apns-topic
+APNS_USE_SANDBOX = os.environ.get("APNS_USE_SANDBOX", "true").lower() == "true"   # dev/TestFlight = sandbox host
+# The .p8 private key: prefer a Render Secret File path; fall back to raw PEM in an env var.
+APNS_PRIVATE_KEY_FILE = os.environ.get("APNS_PRIVATE_KEY_FILE", "").strip()
+APNS_PRIVATE_KEY      = os.environ.get("APNS_PRIVATE_KEY", "").strip()
+
+
+def apns_private_key_pem() -> str:
+    """Return the .p8 PEM contents from the Secret File (preferred) or the env var."""
+    if APNS_PRIVATE_KEY_FILE:
+        try:
+            with open(APNS_PRIVATE_KEY_FILE, "r", encoding="utf-8") as f:
+                return f.read()
+        except OSError as e:
+            print(f"[caloria][apns] could not read APNS_PRIVATE_KEY_FILE: {e}")
+            return ""
+    return APNS_PRIVATE_KEY
+
+
+def apns_ready() -> bool:
+    """True only when every APNs credential is present (so we never half-send)."""
+    return bool(APNS_KEY_ID and APNS_TEAM_ID and APNS_BUNDLE_ID and apns_private_key_pem())
