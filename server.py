@@ -1338,10 +1338,16 @@ class Handler(BaseHTTPRequestHandler):
         action = str((data or {}).get("action", "")).strip().lower()
         respect_quiet = bool((data or {}).get("respect_quiet", False))
         if action == "list":
-            return self._send(200, {"ok": True, "triggers": pushengine.debug_scenarios()})
+            return self._send(200, {"ok": True, "triggers": pushengine.debug_scenarios(),
+                                    "copy_keys": pushengine.debug_copy_keys()})
         if action == "reset":
             return self._send(200, {"ok": True, **pushengine.debug_reset(u["id"])})
         if action == "fire":
+            # `copy` fires an exact message by copy key; `trigger` runs the real
+            # trigger->copy->link mapping. One of the two is provided.
+            copy_key = str((data or {}).get("copy", "")).strip()
+            if copy_key:
+                return self._send(200, {"ok": True, **pushengine.debug_fire_copy(u["id"], copy_key)})
             trig = str((data or {}).get("trigger", "")).strip()
             days = (data or {}).get("days")
             return self._send(200, {"ok": True,

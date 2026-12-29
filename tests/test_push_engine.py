@@ -385,5 +385,34 @@ with db.cursor() as c:
     n_hist = c.execute("SELECT COUNT(*) n FROM push_history WHERE user_id=?", (ud,)).fetchone()["n"]
 ok(n_hist == 0, "50 debug_reset clears the caller's push_history")
 
+# ---- fire ANY copy message individually + stacking (unique collapse) ---------
+keys = pushengine.debug_copy_keys()
+ok(len(keys) >= 25 and "reengage_14d" in keys and "first_meal" in keys and "welcome_back" in keys,
+   "51 debug_copy_keys exposes every distinct message")
+
+_sent.clear()
+r = pushengine.debug_fire_copy(ud, "reengage_14d")
+_expected_14d = {v["title"] for v in pushcopy.variations("reengage_14d")}
+ok(r.get("sent") and _sent and _sent[-1]["title"] in _expected_14d,
+   "52 debug_fire_copy sends the exact message by key")
+
+# two fires of the SAME key get DISTINCT collapse ids (stack, not replace)
+_sent.clear()
+_ = pushengine.debug_fire_copy(ud, "welcome_back")
+_ = pushengine.debug_fire_copy(ud, "welcome_back")
+ok(len(_sent) == 2 and _sent[0]["collapse"] != _sent[1]["collapse"],
+   "53 debug sends use unique collapse ids (stack on the lock screen)")
+
+# ---- simulate BYPASSES the marketing cap (so the tester sees it) -------------
+us = mk_user("simcap@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+with db.cursor() as c:  # pre-fill the marketing budget for today
+    for i in range(5):
+        c.execute("INSERT INTO push_history (user_id, category, trigger_key, dedup_key, "
+                  "title, body, status, created_at) VALUES (?,?,?,?,?,?, 'sent', datetime('now'))",
+                  (us, "daily_motivation", "daily_motivation", f"cap{i}", "t", "b"))
+sim = pushengine.debug_simulate(us, 7, respect_quiet=False)
+ok(any(d["trigger"] == "reengage" for d in sim["due"]) and sim["sent_count"] >= 1,
+   "54 debug_simulate ignores the marketing cap (re-engagement still fires in test)")
+
 print(f"\n{_passed} passed, {_failed} failed")
 sys.exit(1 if _failed else 0)

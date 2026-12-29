@@ -465,7 +465,8 @@ def _finalize(user_id: int, dedup_key: str, status: str, attempted: int, deliver
 
 def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = None,
                   prefs: dict | None = None, sig: dict | None = None,
-                  force_slots: bool = False) -> list[dict]:
+                  force_slots: bool = False, ignore_cap: bool = False,
+                  ignore_dedup: bool = False) -> list[dict]:
     """Return the list of DUE notifications for a user (gated by prefs, quiet hours,
     time window, dedup and the marketing cap). Does NOT send — pure/testable.
 
@@ -498,12 +499,13 @@ def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = 
         except Exception:  # noqa: BLE001 — a bad signal never crashes the tick
             continue
         is_marketing = cat in pushprefs.MARKETING_CATEGORIES
-        if is_marketing and (marketing_used + sum(1 for d in due if d["marketing"])) >= marketing_cap:
+        if (not ignore_cap) and is_marketing and \
+                (marketing_used + sum(1 for d in due if d["marketing"])) >= marketing_cap:
             continue
         link = trig["link_fn"](sig) if "link_fn" in trig else trig.get("link")
         copy_key = trig["copy_fn"](sig) if "copy_fn" in trig else trig["copy"]
         dedup_key = f"{trig['key']}:{trig['period'](sig, now_local)}"
-        if _already_handled(user_id, dedup_key):
+        if (not ignore_dedup) and _already_handled(user_id, dedup_key):
             continue
         ctx = trig.get("ctx", lambda s: {})(sig)
         ctx.setdefault("name", sig.get("name", ""))
@@ -725,15 +727,17 @@ def debug_scenarios() -> list:
     return [t["key"] for t in TRIGGERS]
 
 
-def _send_one(user_id: int, trig: dict, copy_key: str, link, ctx: dict, seed: int) -> dict:
-    """Build + send one message to the caller's own tokens; log to push_history."""
+_dbg_counter = 0
+
+
+def _debug_dispatch(user_id: int, trig: dict, msg: dict, link) -> dict:
+    """Send ONE prebuilt message to the caller's own tokens with a UNIQUE collapse id
+    (so test pushes STACK on the lock screen instead of replacing each other) and a
+    unique dedup (so any trigger can be re-fired). Logs to push_history."""
+    global _dbg_counter
     import push
-    ctx = dict(ctx or {})
-    ctx.setdefault("name", "")
-    msg = pushcopy.pick(copy_key, seed=seed, ctx=ctx)
-    if not msg:
-        return {"error": f"no copy for '{copy_key}'", "delivered": 0, "attempted": 0}
-    dedup = f"dbg:{trig['key']}:{datetime.datetime.utcnow().isoformat()}"  # unique → re-fires freely
+    _dbg_counter += 1
+    dedup = f"dbg:{trig['key']}:{datetime.datetime.utcnow().isoformat()}.{_dbg_counter}"
     with db.cursor() as c:
         c.execute("INSERT OR IGNORE INTO push_history "
                   "(user_id, category, trigger_key, dedup_key, title, body, deep_link, status) "
@@ -746,13 +750,77 @@ def _send_one(user_id: int, trig: dict, copy_key: str, link, ctx: dict, seed: in
                 "link": link, "note": "no device tokens for this user in the current APNs env"}
     res = push.send_to_tokens(tokens, msg["title"], msg["body"],
                               payload_extra={"link": link, "category": trig["category"], "d": dedup},
-                              collapse_id=trig["key"])
+                              collapse_id=dedup)  # UNIQUE per debug send → never replaces
     delivered = int(res.get("delivered", 0))
     _finalize(user_id, dedup, "sent" if delivered else "failed",
               int(res.get("attempted", 0)), delivered, f"configured={res.get('configured')}")
     return {"delivered": delivered, "attempted": int(res.get("attempted", 0)),
             "title": msg["title"], "body": msg["body"], "link": link,
             "configured": res.get("configured"), "dedup_key": dedup}
+
+
+def _send_one(user_id: int, trig: dict, copy_key: str, link, ctx: dict, seed: int) -> dict:
+    """Build + send one message to the caller's own tokens; log to push_history."""
+    ctx = dict(ctx or {})
+    ctx.setdefault("name", "")
+    msg = pushcopy.pick(copy_key, seed=seed, ctx=ctx)
+    if not msg:
+        return {"error": f"no copy for '{copy_key}'", "delivered": 0, "attempted": 0}
+    return _debug_dispatch(user_id, trig, msg, link)
+
+
+# Every copy key -> (deep link, category) so ANY message can be fired standalone with
+# the correct screen + logging category (for deep-link + open-tracking verification).
+_COPY_META = {
+    "daily_motivation":      ("home", "daily_motivation"),
+    "welcome":               ("home", "feature_discovery"),
+    "meal_midday":           ("scan", "meal_tracking"),
+    "meal_evening":          ("checkin", "meal_tracking"),
+    "workout_reminder":      ("workout", "workout_reminders"),
+    "workout_completed":     ("journey", "streaks_achievements"),
+    "streak":                ("journey", "streaks_achievements"),
+    "streak_milestone":      ("journey", "streaks_achievements"),
+    "achievement":           ("journey", "streaks_achievements"),
+    "discover_scan":         ("scan", "feature_discovery"),
+    "discover_coach":        ("coach", "feature_discovery"),
+    "discover_plan":         ("plan", "feature_discovery"),
+    "incomplete_onboarding": ("onboarding", "feature_discovery"),
+    "sub_new_subscriber":    ("coach", "subscription_retention"),
+    "sub_trial":             ("scan", "subscription_retention"),
+    "sub_premium_unused":    ("coach", "subscription_retention"),
+    "sub_inactive":          ("home", "subscription_retention"),
+    "reengage_24h":          ("checkin", "daily_motivation"),
+    "reengage_3d":           ("checkin", "daily_motivation"),
+    "reengage_7d":           ("checkin", "daily_motivation"),
+    "reengage_14d":          ("checkin", "daily_motivation"),
+    "reengage_workout":      ("workout", "daily_motivation"),
+    "reengage_meal":         ("scan", "daily_motivation"),
+    "reengage_coach":        ("coach", "daily_motivation"),
+    "reengage_scan":         ("scan", "daily_motivation"),
+    "first_meal":            ("journey", "streaks_achievements"),
+    "first_coach":           ("coach", "streaks_achievements"),
+    "welcome_back":          ("home", "streaks_achievements"),
+    "activate_first_meal":   ("scan", "meal_tracking"),
+    "trial_ending":          ("premium", "subscription_retention"),
+}
+
+
+def debug_copy_keys() -> list:
+    """Every distinct notification MESSAGE key (what the user actually sees)."""
+    return [k for k in _COPY_META if pushcopy.variations(k)]
+
+
+def debug_fire_copy(user_id: int, copy_key: str) -> dict:
+    """Send ONE exact copy message to the caller's own device (preview any of the ~30
+    distinct notifications individually), with its correct deep link. Never mutates
+    data; stacks on the lock screen (unique collapse id)."""
+    link, category = _COPY_META.get(copy_key, ("home", "daily_motivation"))
+    msg = pushcopy.pick(copy_key, seed=datetime.datetime.now().microsecond, ctx={"n": 7, "name": ""})
+    if not msg:
+        return {"error": f"unknown copy '{copy_key}'", "available": debug_copy_keys()}
+    trig = {"key": copy_key, "category": category}
+    res = _debug_dispatch(user_id, trig, msg, link)
+    return {"copy": copy_key, "category": category, "sent": res.get("delivered", 0) > 0, **res}
 
 
 def debug_fire(user_id: int, trigger_key: str, days=None, respect_quiet: bool = False) -> dict:
@@ -809,7 +877,10 @@ def debug_simulate(user_id: int, days: int, respect_quiet: bool = True) -> dict:
     eval_prefs = prefs
     if not respect_quiet and in_quiet:  # neutralize the quiet gate for this evaluation only
         eval_prefs = {**prefs, "quiet_start": 0, "quiet_end": 0}
-    due = evaluate_user(user_id, now_local=now_local, prefs=eval_prefs, sig=sig)
+    # DEBUG: ignore the marketing cap + dedup so the tester actually SEES every due
+    # notification (production process_all/send_due keeps both — real users are capped).
+    due = evaluate_user(user_id, now_local=now_local, prefs=eval_prefs, sig=sig,
+                        ignore_cap=True, ignore_dedup=True)
     chosen = [{"trigger": x["trigger"]["key"], "category": x["category"], "priority": x["priority"],
                "title": x["msg"]["title"], "body": x["msg"]["body"]} for x in due]
     result = {"simulated_days_inactive": d, "reengage_tier": sig["reengage_tier"],
@@ -817,7 +888,8 @@ def debug_simulate(user_id: int, days: int, respect_quiet: bool = True) -> dict:
     if respect_quiet and in_quiet:
         result["note"] = "evaluated but NOT sent: quiet hours"
         return result
-    n = send_due(user_id, due)
+    # Dispatch each due item with a UNIQUE collapse id so they stack on the device.
+    n = sum(1 for x in due if _debug_dispatch(user_id, x["trigger"], x["msg"], x["link"]).get("delivered", 0) > 0)
     result["sent_count"] = n
     result["sent"] = n > 0
     return result
