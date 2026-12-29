@@ -617,8 +617,8 @@ def explicit_coupon_id(prize: str) -> str:
 IOS_PRODUCTS = {
     "standard_monthly": "com.caloriaclub.premium.monthly",
     "standard_yearly":  "com.caloriaclub.premium.yearly",
-    "wheel_monthly":    "com.caloriaclub.premium.monthlywheel",
-    "wheel_yearly":     "com.caloriaclub.premium.yearlywheel",
+    "wheel_monthly":    "com.caloriaclub.premium.monthly.wheel",
+    "wheel_yearly":     "com.caloriaclub.premium.yearly.wheel",
 }
 WHEEL_IOS_PRODUCT = {
     "monthly": IOS_PRODUCTS["wheel_monthly"],

@@ -97,7 +97,7 @@ def test(desc):
 
 (ROOT, ROOT_KEY), (INTER, INTER_KEY), (LEAF, LEAF_KEY) = build_chain()
 GOOD_PAYLOAD = {"bundleId": "com.caloriaclub.app",
-                "productId": "com.caloriaclub.premium.yearlywheel",
+                "productId": "com.caloriaclub.premium.yearly.wheel",
                 "expiresDate": 9999999999000}
 ALLOWED = set(config.IOS_PRODUCTS.values())
 
