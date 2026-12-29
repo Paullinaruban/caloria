@@ -91,5 +91,19 @@ ok(push.tokens_for_env(False) == [tok] and push.tokens_for_env(True) == [], "14 
 push.delete_token(tok)
 ok(push.tokens_for_user(9) == [], "15 delete_token removes it")
 
+# ---- Unregister selectivity (logout) -----------------------------------------
+# Two devices for the SAME user; unregistering one must NOT remove the other.
+dev_a = "a" * 64
+dev_b = "b" * 64
+push.register_token(dev_a, 42, environment="sandbox")
+push.register_token(dev_b, 42, environment="sandbox")
+ok(sorted(push.tokens_for_user(42)) == sorted([dev_a, dev_b]), "16 user has two device tokens")
+push.delete_token(dev_a)   # what /api/app/push/unregister does for one device
+remaining = push.tokens_for_user(42)
+ok(remaining == [dev_b], "17 unregister deletes ONLY that device; the other remains")
+# Idempotent: deleting an unknown token is a harmless no-op.
+push.delete_token("c" * 64)
+ok(push.tokens_for_user(42) == [dev_b], "18 deleting an unknown token is a no-op")
+
 print(f"\n{_passed} passed, {_failed} failed")
 sys.exit(1 if _failed else 0)

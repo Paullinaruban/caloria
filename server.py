@@ -251,7 +251,8 @@ class Handler(BaseHTTPRequestHandler):
         # NATIVE iOS onboarding (verify-first). App-gated inside the handlers by the
         # X-Caloria-App secret; no Turnstile. The website flow is untouched.
         "/api/app/verify/start", "/api/app/verify/check", "/api/app/register",
-        "/api/app/login", "/api/app/iap/grant", "/api/app/push/register",
+        "/api/app/login", "/api/app/iap/grant",
+        "/api/app/push/register", "/api/app/push/unregister",
         # Winter Arc one-click product-announcement unsubscribe (token-based).
         "/api/winterarc/unsubscribe",
         # Recovery/marketing one-click unsubscribe (token-based, public).
@@ -778,6 +779,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/app/login": self._app_login,
             "/api/app/iap/grant": self._app_iap_grant,
             "/api/app/push/register": self._app_push_register,
+            "/api/app/push/unregister": self._app_push_unregister,
             "/api/analyze": self._analyze,
             "/api/correct": self._correct,
             "/api/meals": self._save_meal,
@@ -1255,6 +1257,17 @@ class Handler(BaseHTTPRequestHandler):
         ok = push.register_token(token, (u["id"] if u else None), environment=env)
         if not ok:
             return self._send(400, {"error": "Invalid device token."})
+        self._send(200, {"ok": True})
+
+    def _app_push_unregister(self, data):
+        """Remove ONE device's APNs token on logout (app-gated). Deletes only the given
+        token, never other tokens of the user. Idempotent — always 200 so logout never
+        blocks on it (the client calls this best-effort)."""
+        if not self._app_gate():
+            return
+        token = str(data.get("token", "")).strip()
+        if token:
+            push.delete_token(token)
         self._send(200, {"ok": True})
 
     def _appstore_notifications(self, data):
