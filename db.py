@@ -137,6 +137,11 @@ def init_db() -> None:
         # config.FOUNDING_MEMBER_EMAILS and auth.grant_founding_if_invited().
         _add_column(c, "users", "founding_member", "INTEGER NOT NULL DEFAULT 0")
         _add_column(c, "users", "founding_member_at", "TEXT")
+        # Last REAL app activity (ISO UTC) — set when the app opens / comes to the
+        # foreground. Drives the push inactivity engine (24h/3d/7d/14d), so merely
+        # opening the app counts as active and resets re-engagement, independent of
+        # whether the user logged anything.
+        _add_column(c, "users", "last_seen_at", "TEXT")
         # Consent evidence captured at signup (auditable).
         _add_column(c, "users", "terms_accepted", "INTEGER NOT NULL DEFAULT 0")
         _add_column(c, "users", "privacy_accepted", "INTEGER NOT NULL DEFAULT 0")
@@ -231,7 +236,9 @@ def init_db() -> None:
                 master                INTEGER NOT NULL DEFAULT 1,
                 daily_motivation      INTEGER NOT NULL DEFAULT 1,
                 meal_tracking         INTEGER NOT NULL DEFAULT 1,
+                hydration             INTEGER NOT NULL DEFAULT 1,
                 workout_reminders     INTEGER NOT NULL DEFAULT 1,
+                coach_checkin         INTEGER NOT NULL DEFAULT 1,
                 streaks_achievements  INTEGER NOT NULL DEFAULT 1,
                 feature_discovery     INTEGER NOT NULL DEFAULT 1,
                 subscription_retention INTEGER NOT NULL DEFAULT 1,
@@ -269,6 +276,10 @@ def init_db() -> None:
         # Engagement: set when the user taps the notification (open-tracking +
         # adaptive frequency for users who consistently ignore).
         _add_column(c, "push_history", "opened_at", "TEXT")
+        # New per-category toggles for existing push_prefs rows (default ON, like the
+        # rest), so upgrading users keep every category enabled until they opt out.
+        _add_column(c, "push_prefs", "hydration", "INTEGER NOT NULL DEFAULT 1")
+        _add_column(c, "push_prefs", "coach_checkin", "INTEGER NOT NULL DEFAULT 1")
         # Retention-email log — dedupes sends (one per user/type/period).
         c.execute(
             """CREATE TABLE IF NOT EXISTS email_log (
@@ -542,6 +553,18 @@ def init_db() -> None:
                 PRIMARY KEY (ref, email_type)
             )"""
         )
+
+
+def touch_last_seen(user_id) -> None:
+    """Record REAL app activity: set users.last_seen_at = now (UTC). Called when the
+    app opens / foregrounds. Cheap + idempotent; a no-op for an unknown user."""
+    if not user_id:
+        return
+    try:
+        with cursor() as c:
+            c.execute("UPDATE users SET last_seen_at=datetime('now') WHERE id=?", (user_id,))
+    except Exception:  # noqa: BLE001 — activity tracking must never break a request
+        pass
 
 
 def kv_get(key: str):

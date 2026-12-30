@@ -255,6 +255,7 @@ class Handler(BaseHTTPRequestHandler):
         "/api/app/login", "/api/app/iap/grant",
         "/api/app/push/register", "/api/app/push/unregister", "/api/app/push/prefs",
         "/api/app/push/test", "/api/app/push/opened", "/api/app/push/debug",
+        "/api/app/active",
         # Winter Arc one-click product-announcement unsubscribe (token-based).
         "/api/winterarc/unsubscribe",
         # Recovery/marketing one-click unsubscribe (token-based, public).
@@ -791,6 +792,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/app/push/test": self._app_push_test,
             "/api/app/push/opened": self._app_push_opened,
             "/api/app/push/debug": self._app_push_debug,
+            "/api/app/active": self._app_active,
             "/api/analyze": self._analyze,
             "/api/correct": self._correct,
             "/api/meals": self._save_meal,
@@ -1271,11 +1273,13 @@ class Handler(BaseHTTPRequestHandler):
         # Capture the device's IANA timezone for local-time scheduling (best-effort;
         # an unknown tz is ignored). Only meaningful once a user is signed in.
         tz = data.get("timezone")
-        if u and tz:
-            try:
-                pushprefs.set_timezone(u["id"], tz)
-            except Exception as e:  # noqa: BLE001 — never fail registration over tz
-                print(f"[caloria][push] tz capture skipped: {e}")
+        if u:
+            db.touch_last_seen(u["id"])   # launch/registration counts as real activity
+            if tz:
+                try:
+                    pushprefs.set_timezone(u["id"], tz)
+                except Exception as e:  # noqa: BLE001 — never fail registration over tz
+                    print(f"[caloria][push] tz capture skipped: {e}")
         self._send(200, {"ok": True})
 
     def _app_push_prefs(self, data):
@@ -1315,6 +1319,26 @@ class Handler(BaseHTTPRequestHandler):
         import pushengine
         marked = pushengine.mark_opened(u["id"], str((data or {}).get("d", "")).strip())
         self._send(200, {"ok": True, "recorded": marked})
+
+    def _app_active(self, data):
+        """Heartbeat: the app opened / came to the foreground. Records REAL app
+        activity (users.last_seen_at) so the push inactivity engine resets the
+        24h/3d/7d/14d sequence the moment the user returns — independent of whether
+        they log anything. App-gated, user-required, best-effort (never 500s)."""
+        if not self._app_gate():
+            return
+        u = self._user()
+        if not u:
+            return self._send(401, {"error": "login required"})
+        db.touch_last_seen(u["id"])
+        # Capture the device timezone opportunistically (same as registration).
+        tz = (data or {}).get("timezone")
+        if tz:
+            try:
+                pushprefs.set_timezone(u["id"], tz)
+            except Exception as e:  # noqa: BLE001
+                print(f"[caloria][push] tz capture skipped: {e}")
+        self._send(200, {"ok": True})
 
     def _app_push_debug(self, data):
         """DEV-ONLY test harness for the retention engine (app-gated, user-required).

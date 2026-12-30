@@ -21,23 +21,31 @@ try:
 except Exception:  # noqa: BLE001 — extremely old runtime
     ZoneInfo = None  # type: ignore
 
-# The six user-controllable categories (DB columns) + the master switch.
+# The user-controllable categories (DB columns) + the master switch. Each maps 1:1
+# to a toggle in the iOS app and gates exactly its own notifications — no category
+# ever sends another category's content.
 CATEGORIES = (
-    "daily_motivation",
-    "meal_tracking",
-    "workout_reminders",
-    "streaks_achievements",
-    "feature_discovery",
-    "subscription_retention",
+    "meal_tracking",          # breakfast/lunch/dinner + "log your meal" nudges
+    "hydration",              # gentle water reminders through waking hours
+    "workout_reminders",      # scheduled / incomplete workout nudges
+    "daily_motivation",       # mindset / self-care / consistency ONLY
+    "coach_checkin",          # AI Wellness Coach check-ins & recommendations
+    "streaks_achievements",   # milestone & badge celebrations
+    "feature_discovery",      # tips about features (never meal/workout/coach reminders)
+    "subscription_retention",  # premium onboarding / trial / offers
 )
-# Which categories count as MARKETING for the per-day cap (see config).
+# Which categories count as MARKETING for the per-day cap (see config). Functional,
+# user-requested reminders (meals, hydration, workouts, coach check-ins) are NEVER
+# capped as marketing — only promotional/discovery copy is.
 MARKETING_CATEGORIES = {"daily_motivation", "feature_discovery", "subscription_retention"}
 
 _DEFAULTS = {
     "master": 1,
-    "daily_motivation": 1,
     "meal_tracking": 1,
+    "hydration": 1,
     "workout_reminders": 1,
+    "daily_motivation": 1,
+    "coach_checkin": 1,
     "streaks_achievements": 1,
     "feature_discovery": 1,
     "subscription_retention": 1,

@@ -75,8 +75,15 @@ def signals(user_id: int, row=None) -> dict:
         except Exception:  # noqa: BLE001
             has_plan = False
 
+    # LOGGING activity (meals/check-ins/workouts) — drives the streak.
     active_days = meal_days | checkin_days | wk_days
-    last_active = max(active_days) if active_days else None
+    # TRUE app activity for the inactivity engine: logging OR simply opening the app
+    # (users.last_seen_at, set on launch/foreground). So a user who opens the app but
+    # logs nothing still counts as active and the re-engagement sequence resets.
+    last_seen_day = _d(_get(row, "last_seen_at"))
+    activity_days = active_days | ({last_seen_day} if last_seen_day else set())
+
+    last_active = max(activity_days) if activity_days else None
     days_inactive = None
     if last_active:
         try:
@@ -84,7 +91,8 @@ def signals(user_id: int, row=None) -> dict:
         except ValueError:
             days_inactive = None
 
-    # Consecutive-day streak ending today or yesterday (grace of one day).
+    # Consecutive-day streak ending today or yesterday (grace of one day). Based on
+    # LOGGING activity only — merely opening the app does not inflate a streak.
     streak = 0
     probe = today if today.isoformat() in active_days else (today - datetime.timedelta(days=1))
     while probe.isoformat() in active_days:
@@ -108,10 +116,12 @@ def signals(user_id: int, row=None) -> dict:
             sub_age = None
 
     # Previous active day strictly before today → detect a RETURN after a gap.
-    prior_days = sorted(d for d in active_days if d < today.isoformat())
+    # Uses TRUE activity (app opens included) so returning to the app — not only
+    # logging — counts as a return and stops re-engagement.
+    prior_days = sorted(d for d in activity_days if d < today.isoformat())
     prev_active = prior_days[-1] if prior_days else None
     return_gap = None
-    active_today = today.isoformat() in active_days
+    active_today = today.isoformat() in activity_days
     if active_today and prev_active:
         try:
             return_gap = (today - datetime.date.fromisoformat(prev_active)).days
@@ -226,31 +236,44 @@ P_REINFORCE    = 5
 P_DISCOVERY    = 6
 
 
-def _reengage_copy(s: dict) -> str:
-    """Personalized re-engagement copy: behavior-flavored when we know the user's
-    dominant prior interest, otherwise the escalating tier message."""
-    flavor = {"workout": "reengage_workout", "meal": "reengage_meal",
-              "coach": "reengage_coach", "scan": "reengage_scan"}.get(s.get("dominant_behavior"))
-    # On the strongest tier (14d) always use the warm generic "we saved your spot"
-    # message; otherwise prefer the behavior-flavored line when we have one.
-    if s.get("reengage_tier") == "14d" or not flavor:
-        return {"24h": "reengage_24h", "3d": "reengage_3d",
-                "7d": "reengage_7d", "14d": "reengage_14d"}.get(s.get("reengage_tier"), "reengage_7d")
-    return flavor
+# A behavior-flavored re-engagement line ALSO belongs to that behavior's category, so
+# it is only ever sent when the matching toggle is on: a meal-flavored "we miss you"
+# counts as a Meal Reminder, a workout-flavored one as a Workout Reminder, etc. When
+# the matching toggle is OFF (or at the 14-day tier), we fall back to a neutral
+# motivational line under Daily Motivation — so Daily Motivation never carries
+# meal/workout/coach content, and the other toggles never leak motivational copy.
+_REENGAGE_FLAVOR = {
+    "workout": ("reengage_workout", "workout_reminders", "workout"),
+    "meal":    ("reengage_meal",    "meal_tracking",     "scan"),
+    "coach":   ("reengage_coach",   "coach_checkin",     "coach"),
+    "scan":    ("reengage_scan",    "feature_discovery", "scan"),
+}
+_REENGAGE_TIER_COPY = {"24h": "reengage_24h", "3d": "reengage_3d",
+                       "7d": "reengage_7d", "14d": "reengage_14d"}
 
 
-def _reengage_link(s: dict) -> str:
-    return {"workout": "workout", "meal": "scan", "coach": "coach",
-            "scan": "scan"}.get(s.get("dominant_behavior"), "checkin")
+def _reengage_resolve(s: dict, prefs: dict) -> dict:
+    """Resolve re-engagement to (category, copy, link) honoring the user's toggles.
+    Behavior-flavored copy is used ONLY when that behavior's own category is enabled;
+    otherwise a neutral Daily-Motivation line. The 14-day tier is always neutral."""
+    tier = s.get("reengage_tier")
+    flavor = _REENGAGE_FLAVOR.get(s.get("dominant_behavior"))
+    if tier != "14d" and flavor and pushprefs.category_enabled(prefs, flavor[1]):
+        copy_key, cat, link = flavor
+        return {"category": cat, "copy": copy_key, "link": link}
+    return {"category": "daily_motivation",
+            "copy": _REENGAGE_TIER_COPY.get(tier, "reengage_7d"), "link": "checkin"}
 
 
 # Each trigger: key, category, link, kind, priority, (hour,minute) for slots,
-# relevant(sig,dt), period(sig,dt) -> dedup suffix, copy key (or copy_fn/link_fn),
-# optional ctx(sig) -> format dict.
+# relevant(sig,dt), period(sig,dt) -> dedup suffix, copy key, optional ctx(sig) ->
+# format dict. A trigger may instead carry resolve(sig,prefs) -> {category,copy,link}
+# to pick its category/copy/link per-user (used by re-engagement so flavored content
+# is gated by the toggle that matches it).
 TRIGGERS = [
     # ---- (1) account / subscription information -------------------------------
     {"key": "trial_ending", "category": "subscription_retention", "link": "premium", "kind": "event",
-     "priority": P_SUBSCRIPTION,
+     "priority": P_SUBSCRIPTION, "essential": True,  # time-critical → exempt from the marketing cap (#10)
      "relevant": lambda s, dt: (s["is_trial"] and s["trial_days_left"] is not None
                                 and 0 <= s["trial_days_left"] <= 1),
      "period": lambda s, dt: f"trialend:{dt.date().isoformat()}", "copy": "trial_ending"},
@@ -261,20 +284,59 @@ TRIGGERS = [
      "period": lambda s, dt: "once", "copy": "sub_new_subscriber"},
 
     # ---- (2) user-requested reminders (time-slot) -----------------------------
+    # MEAL REMINDERS — breakfast / lunch / dinner. Each fires only when the user is
+    # onboarded and has NOT logged a meal today; logging any meal suppresses the rest
+    # of the day's meal nudges (never nudge an action already done). Category:
+    # meal_tracking → gated solely by the Meal Reminders toggle.
+    {"key": "meal_breakfast", "category": "meal_tracking", "link": "scan", "kind": "slot",
+     "priority": P_REMINDER, "at": (config.PUSH_TIME_BREAKFAST, 30),
+     "relevant": lambda s, dt: (s["onboarded"] and not s["meal_today"]),
+     "period": lambda s, dt: dt.date().isoformat(), "copy": "meal_breakfast"},
+
     {"key": "meal_midday", "category": "meal_tracking", "link": "scan", "kind": "slot",
      "priority": P_REMINDER, "at": (config.PUSH_TIME_MIDDAY, 30),
-     "relevant": lambda s, dt: (not s["meal_today"] and s["meals_total"] > 0),
+     "relevant": lambda s, dt: (s["onboarded"] and not s["meal_today"]),
      "period": lambda s, dt: dt.date().isoformat(), "copy": "meal_midday"},
+
+    {"key": "meal_dinner", "category": "meal_tracking", "link": "scan", "kind": "slot",
+     "priority": P_REMINDER, "at": (config.PUSH_TIME_DINNER, 30),
+     "relevant": lambda s, dt: (s["onboarded"] and not s["meal_today"]),
+     "period": lambda s, dt: dt.date().isoformat(), "copy": "meal_dinner"},
+
+    {"key": "meal_evening", "category": "meal_tracking", "link": "checkin", "kind": "slot",
+     "priority": P_REMINDER, "at": (config.PUSH_TIME_CHECKIN, 30),
+     "relevant": lambda s, dt: (s["onboarded"] and not s["meal_today"] and not s["checkin_today"]),
+     "period": lambda s, dt: dt.date().isoformat(), "copy": "meal_evening"},
+
+    # HYDRATION — up to three gentle, evenly spaced water reminders in waking hours.
+    # Time-based only (the app has no water log), always suppressed by quiet hours and
+    # the Hydration toggle. Category: hydration (non-marketing → not rate-capped).
+    {"key": "hydration_am", "category": "hydration", "link": "checkin", "kind": "slot",
+     "priority": P_REMINDER, "at": (config.PUSH_TIME_HYDRATE_1, 0),
+     "relevant": lambda s, dt: s["onboarded"],
+     "period": lambda s, dt: f"h1:{dt.date().isoformat()}", "copy": "hydration"},
+
+    {"key": "hydration_noon", "category": "hydration", "link": "checkin", "kind": "slot",
+     "priority": P_REMINDER, "at": (config.PUSH_TIME_HYDRATE_2, 0),
+     "relevant": lambda s, dt: s["onboarded"],
+     "period": lambda s, dt: f"h2:{dt.date().isoformat()}", "copy": "hydration"},
+
+    {"key": "hydration_pm", "category": "hydration", "link": "checkin", "kind": "slot",
+     "priority": P_REMINDER, "at": (config.PUSH_TIME_HYDRATE_3, 0),
+     "relevant": lambda s, dt: s["onboarded"],
+     "period": lambda s, dt: f"h3:{dt.date().isoformat()}", "copy": "hydration"},
 
     {"key": "workout_reminder", "category": "workout_reminders", "link": "workout", "kind": "slot",
      "priority": P_REMINDER, "at": (config.PUSH_TIME_EVENING, 30),
      "relevant": lambda s, dt: (s["has_workout_plan"] and not s["workout_today"]),
      "period": lambda s, dt: dt.date().isoformat(), "copy": "workout_reminder"},
 
-    {"key": "meal_evening", "category": "meal_tracking", "link": "checkin", "kind": "slot",
-     "priority": P_REMINDER, "at": (config.PUSH_TIME_CHECKIN, 30),
-     "relevant": lambda s, dt: (not s["meal_today"] and not s["checkin_today"] and s["meals_total"] > 0),
-     "period": lambda s, dt: dt.date().isoformat(), "copy": "meal_evening"},
+    # AI COACH — a weekly check-in nudge for premium members. Category: coach_checkin
+    # → gated solely by the AI Coach toggle.
+    {"key": "coach_checkin", "category": "coach_checkin", "link": "coach", "kind": "slot",
+     "priority": P_REMINDER, "at": (config.PUSH_TIME_COACH, 0),
+     "relevant": lambda s, dt: (s["onboarded"] and s["premium"] and not s["first_coach_today"]),
+     "period": lambda s, dt: _iso_week(dt.date()), "copy": "coach_checkin"},
 
     # ---- (3) onboarding & new-user activation ---------------------------------
     {"key": "welcome", "category": "feature_discovery", "link": "home", "kind": "event",
@@ -298,11 +360,13 @@ TRIGGERS = [
      "period": lambda s, dt: _iso_week(dt.date()), "copy": "discover_plan"},
 
     # ---- (4) inactivity re-engagement (one personalized message per tier) -----
+    # Re-engagement: category + copy + link are resolved per-user via _reengage_resolve
+    # so flavored content is gated by the matching toggle (see that function).
     {"key": "reengage", "category": "daily_motivation", "kind": "event",
      "priority": P_INACTIVITY,
      "relevant": lambda s, dt: s["reengage_tier"] is not None,
      "period": lambda s, dt: f"{s['reengage_tier']}:{s['reengage_episode']}",
-     "copy_fn": _reengage_copy, "link_fn": _reengage_link},
+     "resolve": _reengage_resolve},
 
     {"key": "sub_inactive", "category": "subscription_retention", "link": "home", "kind": "event",
      "priority": P_INACTIVITY,
@@ -352,7 +416,7 @@ TRIGGERS = [
      "relevant": lambda s, dt: (not s["used_scan"] and (s["account_age_days"] or 0) >= 1 and s["onboarded"]),
      "period": lambda s, dt: _iso_week(dt.date()), "copy": "discover_scan"},
 
-    {"key": "discover_coach", "category": "feature_discovery", "link": "coach", "kind": "event",
+    {"key": "discover_coach", "category": "coach_checkin", "link": "coach", "kind": "event",
      "priority": P_DISCOVERY,
      "relevant": lambda s, dt: (not s["used_coach"] and (s["account_age_days"] or 0) >= 2 and s["onboarded"]),
      "period": lambda s, dt: _iso_week(dt.date()), "copy": "discover_coach"},
@@ -443,14 +507,17 @@ def _already_handled(user_id: int, dedup_key: str) -> bool:
                          (user_id, dedup_key)).fetchone() is not None
 
 
-def _claim(user_id: int, trig: dict, dedup_key: str, msg: dict, link: str | None = None) -> bool:
-    """Reserve the unique slot BEFORE sending (idempotency). True if we got it."""
+def _claim(user_id: int, trig: dict, dedup_key: str, msg: dict, link: str | None = None,
+           category: str | None = None) -> bool:
+    """Reserve the unique slot BEFORE sending (idempotency). True if we got it.
+    `category` overrides trig['category'] for triggers whose category is resolved
+    per-user (re-engagement), so push_history records the real delivered category."""
     with db.cursor() as c:
         cur = c.execute(
             "INSERT OR IGNORE INTO push_history "
             "(user_id, category, trigger_key, dedup_key, title, body, deep_link, status) "
             "VALUES (?,?,?,?,?,?,?, 'queued')",
-            (user_id, trig["category"], trig["key"], dedup_key,
+            (user_id, category or trig["category"], trig["key"], dedup_key,
              msg["title"], msg["body"], link if link is not None else trig.get("link")))
         return cur.rowcount == 1
 
@@ -488,7 +555,10 @@ def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = 
     # relevant notification wins (subscription > reminders > activation >
     # inactivity > reinforcement > discovery/marketing).
     for trig in sorted(TRIGGERS, key=lambda t: t.get("priority", 99)):
-        cat = trig["category"]
+        # Resolve category/copy/link first (re-engagement picks these per-user), then
+        # gate on the RESOLVED category so content never escapes its matching toggle.
+        resolved = trig["resolve"](sig, prefs) if "resolve" in trig else None
+        cat = resolved["category"] if resolved else trig["category"]
         if not pushprefs.category_enabled(prefs, cat):
             continue
         if trig["kind"] == "slot" and not force_slots and not _slot_due(trig, now_local):
@@ -498,12 +568,15 @@ def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = 
                 continue
         except Exception:  # noqa: BLE001 — a bad signal never crashes the tick
             continue
-        is_marketing = cat in pushprefs.MARKETING_CATEGORIES
+        # Essential, time-critical notices (e.g. trial ending) are kept SEPARATE from
+        # the marketing cap (#10): they neither consume nor are blocked by it. They
+        # still respect the category toggle, quiet hours and dedup.
+        is_marketing = (cat in pushprefs.MARKETING_CATEGORIES) and not trig.get("essential")
         if (not ignore_cap) and is_marketing and \
                 (marketing_used + sum(1 for d in due if d["marketing"])) >= marketing_cap:
             continue
-        link = trig["link_fn"](sig) if "link_fn" in trig else trig.get("link")
-        copy_key = trig["copy_fn"](sig) if "copy_fn" in trig else trig["copy"]
+        link = resolved["link"] if resolved else (trig.get("link"))
+        copy_key = resolved["copy"] if resolved else trig["copy"]
         dedup_key = f"{trig['key']}:{trig['period'](sig, now_local)}"
         if (not ignore_dedup) and _already_handled(user_id, dedup_key):
             continue
@@ -525,7 +598,8 @@ def send_due(user_id: int, due: list[dict], max_per_user: int = 3) -> int:
     for item in due:
         if sent >= max_per_user:
             break
-        if not _claim(user_id, item["trigger"], item["dedup_key"], item["msg"], link=item["link"]):
+        if not _claim(user_id, item["trigger"], item["dedup_key"], item["msg"],
+                      link=item["link"], category=item["category"]):
             continue  # someone else claimed it (restart/concurrent) — never double-send
         tokens = _tokens_for_user_env(user_id)
         if not tokens:
@@ -592,10 +666,12 @@ def send_test(user_id: int, category: str | None = None) -> dict:
     cat = category if category in pushprefs.CATEGORIES else "daily_motivation"
     sample_copy = {
         "daily_motivation": "daily_motivation", "meal_tracking": "meal_midday",
-        "workout_reminders": "workout_reminder", "streaks_achievements": "streak_milestone",
+        "hydration": "hydration", "workout_reminders": "workout_reminder",
+        "coach_checkin": "coach_checkin", "streaks_achievements": "streak_milestone",
         "feature_discovery": "discover_scan", "subscription_retention": "sub_premium_unused",
     }[cat]
-    link = {"daily_motivation": "home", "meal_tracking": "scan", "workout_reminders": "workout",
+    link = {"daily_motivation": "home", "meal_tracking": "scan", "hydration": "checkin",
+            "workout_reminders": "workout", "coach_checkin": "coach",
             "streaks_achievements": "journey", "feature_discovery": "scan",
             "subscription_retention": "coach"}[cat]
     msg = pushcopy.pick(sample_copy, seed=datetime.datetime.now().microsecond,
@@ -700,8 +776,14 @@ _SCENARIO_SIG = {
     "incomplete_onboarding": {"onboarded": False, "account_age_days": 1},
     "activate_first_meal":   {"onboarded": True, "meals_total": 0, "account_age_days": 1},
     "activate_workout_plan": {"onboarded": True, "has_workout_plan": False, "account_age_days": 2},
-    "meal_midday":           {"meal_today": False, "meals_total": 3},
-    "meal_evening":          {"meal_today": False, "checkin_today": False, "meals_total": 3},
+    "meal_breakfast":        {"onboarded": True, "meal_today": False},
+    "meal_midday":           {"onboarded": True, "meal_today": False},
+    "meal_dinner":           {"onboarded": True, "meal_today": False},
+    "meal_evening":          {"onboarded": True, "meal_today": False, "checkin_today": False},
+    "hydration_am":          {"onboarded": True},
+    "hydration_noon":        {"onboarded": True},
+    "hydration_pm":          {"onboarded": True},
+    "coach_checkin":         {"onboarded": True, "premium": True, "first_coach_today": False},
     "workout_reminder":      {"has_workout_plan": True, "workout_today": False},
     "workout_completed":     {"workout_today": True},
     "first_meal":            {"first_meal_today": True},
@@ -774,15 +856,20 @@ def _send_one(user_id: int, trig: dict, copy_key: str, link, ctx: dict, seed: in
 _COPY_META = {
     "daily_motivation":      ("home", "daily_motivation"),
     "welcome":               ("home", "feature_discovery"),
+    "meal_breakfast":        ("scan", "meal_tracking"),
     "meal_midday":           ("scan", "meal_tracking"),
+    "meal_dinner":           ("scan", "meal_tracking"),
     "meal_evening":          ("checkin", "meal_tracking"),
+    "meal_log":              ("scan", "meal_tracking"),
+    "hydration":             ("checkin", "hydration"),
+    "coach_checkin":         ("coach", "coach_checkin"),
     "workout_reminder":      ("workout", "workout_reminders"),
     "workout_completed":     ("journey", "streaks_achievements"),
     "streak":                ("journey", "streaks_achievements"),
     "streak_milestone":      ("journey", "streaks_achievements"),
     "achievement":           ("journey", "streaks_achievements"),
     "discover_scan":         ("scan", "feature_discovery"),
-    "discover_coach":        ("coach", "feature_discovery"),
+    "discover_coach":        ("coach", "coach_checkin"),
     "discover_plan":         ("plan", "feature_discovery"),
     "incomplete_onboarding": ("onboarding", "feature_discovery"),
     "sub_new_subscriber":    ("coach", "subscription_retention"),
@@ -848,8 +935,13 @@ def debug_fire(user_id: int, trigger_key: str, days=None, respect_quiet: bool = 
     if respect_quiet and in_quiet:
         out["note"] = "suppressed: quiet hours"
         return out
-    link = trig["link_fn"](sig) if "link_fn" in trig else trig.get("link")
-    copy_key = trig["copy_fn"](sig) if "copy_fn" in trig else trig["copy"]
+    if "resolve" in trig:
+        r = trig["resolve"](sig, prefs)
+        link, copy_key = r["link"], r["copy"]
+        out["category"] = r["category"]
+    else:
+        link = trig.get("link")
+        copy_key = trig["copy"]
     ctx = trig.get("ctx", lambda s: {})(sig)
     res = _send_one(user_id, trig, copy_key, link, ctx, seed=(now_local.microsecond or user_id))
     out.update(res)

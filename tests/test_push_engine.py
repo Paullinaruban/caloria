@@ -192,9 +192,9 @@ add_meal(u, YESTERDAY)   # established logger → meal_midday fires at noon
 pr = pushprefs.get(u)
 dt = noon(pr)
 due1 = pushengine.evaluate_user(u, now_local=dt)
-n1 = pushengine.send_due(u, due1)
+n1 = pushengine.send_due(u, due1, max_per_user=20)   # drain fully to test dedup, not the cap
 due2 = pushengine.evaluate_user(u, now_local=dt)  # same period
-n2 = pushengine.send_due(u, due2)
+n2 = pushengine.send_due(u, due2, max_per_user=20)
 ok(n1 >= 1 and n2 == 0, f"17 idempotent: first send {n1}, duplicate send {n2}")
 midday_sends = [s for s in _sent if s["link"] == "scan"]
 ok(len(midday_sends) >= 1, "18 send carried the deep link (scan)")
@@ -247,7 +247,7 @@ ok(reengage_item(u2gap) is None, "25 no inactivity push on day 2 (between tiers)
 # ---- one per episode: after sending, the SAME tier/episode won't resend -------
 pr = pushprefs.get(u7)
 due = pushengine.evaluate_user(u7, now_local=pushprefs.local_now(pr).replace(hour=14))
-n = pushengine.send_due(u7, due)
+n = pushengine.send_due(u7, due, max_per_user=20)
 due2 = pushengine.evaluate_user(u7, now_local=pushprefs.local_now(pr).replace(hour=14))
 ok(n >= 1 and not any(d["trigger"]["key"] == "reengage" for d in due2),
    "26 inactivity: one message per tier/episode (no repeat)")
@@ -413,6 +413,121 @@ with db.cursor() as c:  # pre-fill the marketing budget for today
 sim = pushengine.debug_simulate(us, 7, respect_quiet=False)
 ok(any(d["trigger"] == "reengage" for d in sim["due"]) and sim["sent_count"] >= 1,
    "54 debug_simulate ignores the marketing cap (re-engagement still fires in test)")
+
+# ---------------------------------------------------------------------------
+# CATEGORY ISOLATION — every toggle controls ONLY its own category's content.
+# ---------------------------------------------------------------------------
+def _due_at(uid, hour, minute=45):
+    pr = pushprefs.get(uid)
+    dt = datetime.datetime.now(pushprefs.tzinfo_for(pr)).replace(
+        hour=hour, minute=minute, second=0, microsecond=0)
+    return pushengine.evaluate_user(uid, now_local=dt)
+
+# New categories exist and map 1:1.
+ok("hydration" in pushprefs.CATEGORIES and "coach_checkin" in pushprefs.CATEGORIES,
+   "55 hydration + coach_checkin are real categories")
+
+# Hydration fires in its waking-hour slots, and its copy is hydration copy only.
+uh = mk_user("hydr@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+due = _due_at(uh, 10, 0)  # hydration_am slot
+hyd = [d for d in due if d["category"] == "hydration"]
+ok(hyd and all(d["msg"]["title"] in {v["title"] for v in pushcopy.variations("hydration")} for d in hyd),
+   "56 hydration slot fires with hydration copy")
+# Toggle hydration OFF → no hydration pushes at all.
+pushprefs.set_prefs(uh, {"hydration": 0})
+ok(not any(d["category"] == "hydration" for d in _due_at(uh, 10, 0)),
+   "57 hydration OFF → zero hydration pushes")
+
+# Meal reminders fire for an onboarded user who hasn't logged today (no lifetime
+# meal required), and logging today suppresses them.
+um = mk_user("mealr@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+ok(any(d["trigger"]["key"] == "meal_breakfast" for d in _due_at(um, 8, 45)),
+   "58 meal breakfast reminder fires for onboarded user with no meal today")
+add_meal(um, TODAY)  # logged today → meal reminders stop
+ok(not any(d["category"] == "meal_tracking" and d["trigger"]["key"].startswith("meal_")
+           for d in _due_at(um, 12, 45)),
+   "59 logging a meal today suppresses further meal reminders")
+
+# AI Coach check-in belongs to coach_checkin and is gated by that toggle.
+uc = mk_user("coachr@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5,
+             iap_active=1, iap_expires_at=(datetime.date.today()+datetime.timedelta(days=30)).isoformat())
+due = _due_at(uc, 19, 0)
+ok(any(d["trigger"]["key"] == "coach_checkin" and d["category"] == "coach_checkin" for d in due),
+   "60 coach check-in fires under the coach_checkin category")
+pushprefs.set_prefs(uc, {"coach_checkin": 0})
+ok(not any(d["category"] == "coach_checkin" for d in _due_at(uc, 19, 0)),
+   "61 AI Coach OFF → zero coach_checkin pushes")
+
+# THE LEAK FIX: a meal-dominant inactive user with Meal Reminders OFF must NOT get
+# meal-flavored re-engagement — it falls back to a neutral Daily Motivation line.
+uml = mk_inactive("leak@t.co", 9)          # dominant behavior = meal (has a past meal)
+add_meal(uml, (datetime.date.today() - datetime.timedelta(days=9)).isoformat())
+it = reengage_item(uml)
+ok(it and it["category"] == "meal_tracking" and it["msg"]["title"] in
+   {v["title"] for v in pushcopy.variations("reengage_meal")},
+   "62 meal-dominant re-engagement is a Meal Reminder by default")
+pushprefs.set_prefs(uml, {"meal_tracking": 0})   # user opted out of meal reminders
+it2 = reengage_item(uml)
+ok(it2 and it2["category"] == "daily_motivation" and it2["msg"]["title"] not in
+   {v["title"] for v in pushcopy.variations("reengage_meal")},
+   "63 Meal Reminders OFF → re-engagement does NOT send meal content (falls back to motivation)")
+# ...and with BOTH meal + motivation OFF, re-engagement is fully suppressed.
+pushprefs.set_prefs(uml, {"daily_motivation": 0})
+ok(reengage_item(uml) is None,
+   "64 meal + motivation OFF → no re-engagement push leaks through")
+
+# Enable ONLY meal_tracking (everything else off) → nothing but meal content is due.
+usolo = mk_user("solo@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+pushprefs.set_prefs(usolo, {k: (1 if k == "meal_tracking" else 0) for k in pushprefs.CATEGORIES})
+allcat = {d["category"] for d in _due_at(usolo, 8, 45)} | {d["category"] for d in _due_at(usolo, 12, 45)}
+ok(allcat <= {"meal_tracking"},
+   f"65 only Meal Reminders ON → only meal_tracking fires ({sorted(allcat)})")
+
+# ---------------------------------------------------------------------------
+# REAL app-activity tracking (last_seen_at) drives inactivity — #1/#4/#5.
+# ---------------------------------------------------------------------------
+def _set_last_seen(uid, when_iso):
+    with db.cursor() as c:
+        c.execute("UPDATE users SET last_seen_at=? WHERE id=?", (when_iso, uid))
+
+# A user inactive by DATA for 9 days but who OPENED the app today is NOT inactive,
+# and re-engagement is suppressed (opening the app resets the sequence).
+uopen = mk_inactive("reopened@t.co", 9, scans_used=1)
+_set_last_seen(uopen, datetime.datetime.utcnow().isoformat())
+sig = pushengine.signals(uopen)
+ok(sig["days_inactive"] == 0 and sig["reengage_tier"] is None and sig["active_today"],
+   "66 opening the app (last_seen today) clears inactivity")
+ok(reengage_item(uopen) is None, "67 no outdated re-engagement after the user returns")
+
+# Back-compat: inactive by data with NO app-open recorded → still re-engages.
+uold = mk_inactive("stale@t.co", 9, scans_used=1)
+ok((reengage_item(uold) or {}).get("dedup_key", "").startswith("reengage:7d"),
+   "68 inactive (no app-open data) still triggers re-engagement")
+
+# Inactivity derived purely from last app-open when the user logs nothing.
+uls = mk_user("lastseen@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+_set_last_seen(uls, (datetime.date.today() - datetime.timedelta(days=9)).isoformat() + " 10:00:00")
+sig = pushengine.signals(uls)
+ok(sig["days_inactive"] == 9 and sig["reengage_tier"] == "7d",
+   "69 inactivity computed from last app-open when there's no logging")
+
+# Streak counts LOGGING only — mere app-opens don't inflate it.
+ok(pushengine.signals(uopen)["streak"] == 0,
+   "70 opening the app does not inflate the logging streak")
+
+# #10: trial_ending is ESSENTIAL → fires even when the marketing cap is exhausted.
+ut = mk_user("tend@t.co", created_at=OLD, profile_json='{"a":1}', subscription_status="trialing",
+             iap_expires_at=(datetime.date.today() + datetime.timedelta(days=1)).isoformat(),
+             scans_used=5)
+with db.cursor() as c:  # exhaust today's marketing budget
+    for i in range(config.PUSH_MAX_MARKETING_PER_DAY + 2):
+        c.execute("INSERT INTO push_history (user_id, category, trigger_key, dedup_key, "
+                  "title, body, status, created_at) VALUES (?,?,?,?,?,?, 'sent', datetime('now'))",
+                  (ut, "subscription_retention", "x", f"mkt{i}", "t", "b"))
+due = _due_at(ut, 10, 0)
+te = next((d for d in due if d["trigger"]["key"] == "trial_ending"), None)
+ok(te is not None and not te["marketing"],
+   "71 essential trial_ending is kept separate from the marketing cap")
 
 print(f"\n{_passed} passed, {_failed} failed")
 sys.exit(1 if _failed else 0)

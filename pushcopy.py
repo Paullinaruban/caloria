@@ -27,6 +27,16 @@ _VARIANTS: dict[str, list[dict]] = {
         {"title": "So glad you're here ✨", "body": "This is your space to glow. Take a look around whenever you're ready."},
     ],
     # ---- Meal Tracking --------------------------------------------------------
+    "meal_breakfast": [
+        {"title": "Good morning! 🥑", "body": "Time for breakfast, bestie. Don't forget to fuel your body today."},
+        {"title": "Breakfast o'clock ☀️", "body": "Start strong — snap or log your first meal and set the tone for the day."},
+        {"title": "Morning fuel 🍓", "body": "A quick breakfast log keeps your glow (and your energy) going. 📸"},
+    ],
+    "meal_log": [
+        {"title": "What's on your plate today? 🍽️", "body": "Let's track your nutrition — a quick log keeps your journey glowing."},
+        {"title": "Don't forget to log 💗", "body": "Finish today's food diary in a few taps. Small habit, big transformation."},
+        {"title": "Haven't logged yet? 🌸", "body": "No pressure, bestie — just a gentle nudge to capture today's meals."},
+    ],
     "meal_midday": [
         {"title": "Lunchtime check-in 🥗", "body": "Snap a pic. Let Caloria do the counting. 📸"},
         {"title": "What's on your plate? 🍓", "body": "Log today's meal in seconds — your future self loves the consistency."},
@@ -36,6 +46,23 @@ _VARIANTS: dict[str, list[dict]] = {
         {"title": "Evening check-in 🌙", "body": "How did today feel? A quick log keeps your streak and your glow alive."},
         {"title": "Before you wind down 💫", "body": "Log your day in a few taps — small habits, big transformation."},
         {"title": "One soft reminder 🌸", "body": "Haven't logged today yet? No pressure — just a gentle nudge from your wellness bestie."},
+    ],
+    "meal_dinner": [
+        {"title": "Dinnertime check-in 🍝", "body": "Don't forget to log your dinner — you're so close to a full day tracked."},
+        {"title": "Last meal of the day? 🌙", "body": "A quick dinner log completes today's diary. Proud of your consistency, bestie."},
+    ],
+    # ---- Hydration ------------------------------------------------------------
+    "hydration": [
+        {"title": "Hydration check! 💧", "body": "Time for a glass of water, gorgeous. Your body will thank you."},
+        {"title": "Water break? 💗", "body": "A little sip goes a long way. Staying hydrated is self-care too."},
+        {"title": "Stay hydrated, bestie 🫧", "body": "Reach for your water bottle — hydration keeps your glow going all day."},
+        {"title": "Sip, sip, glow ✨", "body": "A quick water break now keeps your energy up. You've got this."},
+    ],
+    # ---- AI Coach check-ins ---------------------------------------------------
+    "coach_checkin": [
+        {"title": "Check in with your Coach 💬", "body": "Your AI Wellness Coach has a moment for you. Ask anything, anytime."},
+        {"title": "A little coach time? ✨", "body": "Review your personalized recommendations and keep your momentum going."},
+        {"title": "Your coach is here 💗", "body": "How's your day going? A quick chat keeps your wellness journey on track."},
     ],
     # ---- Workout Reminders ----------------------------------------------------
     "workout_reminder": [

@@ -834,9 +834,18 @@ PUSH_QUIET_END   = int(os.environ.get("PUSH_QUIET_END", "8"))
 # Default suggested send times (local hour) per schedule slot. Each is only sent
 # when its trigger is actually relevant for the user (see pushengine.py).
 PUSH_TIME_MORNING   = int(os.environ.get("PUSH_TIME_MORNING", "9"))    # daily motivation
-PUSH_TIME_MIDDAY    = int(os.environ.get("PUSH_TIME_MIDDAY", "12"))    # 12:30 meal nudge (minute below)
+PUSH_TIME_BREAKFAST = int(os.environ.get("PUSH_TIME_BREAKFAST", "8"))   # 8:30 breakfast meal nudge
+PUSH_TIME_MIDDAY    = int(os.environ.get("PUSH_TIME_MIDDAY", "12"))    # 12:30 lunch meal nudge (minute below)
+PUSH_TIME_DINNER    = int(os.environ.get("PUSH_TIME_DINNER", "18"))    # 18:30 dinner meal nudge
 PUSH_TIME_EVENING   = int(os.environ.get("PUSH_TIME_EVENING", "17"))   # 17:30 workout (minute below)
 PUSH_TIME_CHECKIN   = int(os.environ.get("PUSH_TIME_CHECKIN", "20"))   # 20:30 evening check-in
+PUSH_TIME_COACH     = int(os.environ.get("PUSH_TIME_COACH", "19"))     # 19:00 AI Coach check-in
+# Hydration reminders — up to three gentle, evenly spaced water nudges in waking hours.
+# These are time-based only (the app has no water-intake log), and still respect the
+# user's quiet hours + the Hydration toggle.
+PUSH_TIME_HYDRATE_1 = int(os.environ.get("PUSH_TIME_HYDRATE_1", "10"))  # mid-morning
+PUSH_TIME_HYDRATE_2 = int(os.environ.get("PUSH_TIME_HYDRATE_2", "14"))  # early afternoon
+PUSH_TIME_HYDRATE_3 = int(os.environ.get("PUSH_TIME_HYDRATE_3", "16"))  # late afternoon
 
 
 def push_campaigns_ready() -> bool:
