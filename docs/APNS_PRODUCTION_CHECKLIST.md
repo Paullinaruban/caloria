@@ -1,5 +1,18 @@
 # APNs Production Checklist — TestFlight / App Store transition
 
+> **STATUS (notification system): COMPLETE & LIVE for all users in the sandbox
+> APNs environment.** Copy, tone, categories, automatic tone rotation, global
+> anti-spam limits (max 4 non-essential/user/day, ≥180 min apart, ≤1 non-essential
+> per tick, essential trial-ending exempt), quiet hours, dedup and per-category
+> preferences are all final and deployed. `PUSH_CAMPAIGNS_ENABLED=true`,
+> `PUSH_TEST_USER_IDS` removed (all users).
+>
+> **THE ONLY REMAINING LAUNCH REQUIREMENT:** set **`APNS_USE_SANDBOX=false`** when
+> cutting the TestFlight / App Store production build — after verifying production
+> APNs credentials (the `.p8` key, Key ID, Team ID, bundle id). Until then the
+> system intentionally targets sandbox-token (dev) devices only. No other code or
+> config change is pending.
+
 Reference document only. **Do not apply these changes until you are cutting the
 TestFlight / App Store build.** During normal development (builds installed via
 Xcode or `devicectl`) the settings stay as they are now.
