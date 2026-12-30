@@ -641,5 +641,50 @@ rtest = pushengine.send_test(usend)
 ok(rtest.get("sent") is False and rtest.get("detail") == "no_device_tokens" and rtest.get("note"),
    "86 send_test surfaces a no-device-token failure (never a false success)")
 
+# ---------------------------------------------------------------------------
+# COPY DEPTH — every category meets its per-tone minimum (real variety, not spam).
+# ---------------------------------------------------------------------------
+_CAT_KEYS = {
+    "daily_motivation": (["daily_motivation"], 20),
+    "meal": (["meal_breakfast", "meal_midday", "meal_dinner", "meal_evening", "meal_log"], 15),
+    "hydration": (["hydration"], 15),
+    "workout": (["workout_reminder"], 15),
+    "coach": (["coach_checkin", "discover_coach"], 15),
+    "streak": (["streak_milestone", "streak", "achievement"], 15),
+    "feature": (["discover_scan", "discover_plan"], 12),
+    "subscription": (["trial_ending", "sub_trial", "sub_premium_unused", "sub_inactive", "sub_new_subscriber"], 10),
+    "reengage": (["reengage_24h", "reengage_3d", "reengage_7d", "reengage_14d",
+                  "reengage_workout", "reengage_meal", "reengage_coach", "reengage_scan"], 15),
+}
+_depth_ok = True
+_low = []
+for _label, (_keys, _target) in _CAT_KEYS.items():
+    for _tone in ("sweet", "sassy", "roast"):
+        _n = sum(len(pushcopy._VARIANTS[_tone].get(_k, [])) for _k in _keys)
+        if _n < _target:
+            _depth_ok = False
+            _low.append(f"{_label}/{_tone}={_n}<{_target}")
+ok(_depth_ok, f"87 every category meets its per-tone message minimum (low: {_low})")
+
+# No accidental duplicate bodies WITHIN a tone+key (each variant is unique).
+_dups = []
+for _tone in ("sweet", "sassy", "roast"):
+    for _k, _opts in pushcopy._VARIANTS[_tone].items():
+        _bodies = [(o["body"] if isinstance(o, dict) else o) for o in _opts]
+        if len(_bodies) != len(set(_bodies)):
+            _dups.append(f"{_tone}/{_k}")
+ok(not _dups, f"88 no duplicate messages within a tone+category ({_dups})")
+
+# Roast never shames body/weight/food-amount/appearance (keyword guard).
+_banned = ("fat", "lazy", "ugly", "disgusting", "gross", "worthless", "overweight",
+           "skinny", "calories you ate", "too much food")
+_bad = []
+for _k, _opts in pushcopy._VARIANTS["roast"].items():
+    for _o in _opts:
+        _t = (_o if isinstance(_o, str) else _o.get("body", "")).lower()
+        if any(b in _t for b in _banned):
+            _bad.append((_k, _t))
+ok(not _bad, f"89 roast copy never shames body/food/appearance ({_bad})")
+
 print(f"\n{_passed} passed, {_failed} failed")
 sys.exit(1 if _failed else 0)

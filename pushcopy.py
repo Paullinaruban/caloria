@@ -377,6 +377,349 @@ _ROAST: dict[str, list[str]] = {
     "meal_log": ["You logged nothing today. Bold strategy."],
 }
 
+# ---------------------------------------------------------------------------
+# SUPPLEMENTAL variety — merged into the pools above to reach per-tone/per-category
+# minimums. Approved/original copy above is preserved; these only ADD. Nothing here
+# shames weight, food, body, appearance or inactivity; roast stays playful.
+# ---------------------------------------------------------------------------
+_SWEET_EXTRA: dict[str, list[dict]] = {
+    "daily_motivation": [
+        {"title": "Soft power 🌷", "body": "Gentle and consistent beats harsh and once. You've got this."},
+        {"title": "Your pace 🕊️", "body": "No rushing. Your journey moves exactly as fast as you do."},
+        {"title": "Little wins 🌸", "body": "Celebrate the small stuff — it adds up to everything."},
+        {"title": "Fresh page 📖", "body": "Yesterday's done. Today is a brand-new, soft beginning."},
+        {"title": "You matter 💗", "body": "Taking care of you is never time wasted."},
+        {"title": "Bloom time 🌼", "body": "Water your goals today — they're growing even when you can't see it."},
+        {"title": "Breathe & begin 🌿", "body": "One deep breath, one small step. That's enough."},
+        {"title": "Keep glowing 💛", "body": "Consistency is just love for your future self."},
+        {"title": "Here for you 🤍", "body": "Whatever today holds, a little self-care fits inside it."},
+        {"title": "Main character ✨", "body": "Showing up for yourself is the whole plot."},
+        {"title": "Glow on ✨", "body": "You're doing better than you think. Keep showing up."},
+        {"title": "Sweet start 🍓", "body": "A kind morning to you. Let's ease into something good."},
+        {"title": "Your reminder 💫", "body": "Tiny habits today become the life you want tomorrow."},
+        {"title": "Gentle nudge 🌙", "body": "Progress isn't loud. Keep going quietly, beautifully."},
+    ],
+    "meal_breakfast": [
+        {"title": "Rise & dine ☀️", "body": "A little breakfast keeps your energy glowing. Fuel up, beautiful."},
+        {"title": "Soft start 🌸", "body": "No rush — just a gentle nudge to eat something lovely."},
+    ],
+    "meal_midday": [
+        {"title": "Midday moment 💗", "body": "A quick lunch log keeps your rhythm glowing."},
+        {"title": "Fuel up 🥙", "body": "You deserve a nourishing midday meal — and a quick log."},
+    ],
+    "meal_dinner": [
+        {"title": "Wind-down fuel 🕯️", "body": "Something cozy tonight? Log it whenever you can."},
+        {"title": "Almost there 💗", "body": "One more meal logged and today's complete."},
+    ],
+    "hydration": [
+        {"title": "Glow fuel 💦", "body": "Water is the easiest glow-up there is. Go get some."},
+        {"title": "Gentle nudge 🌿", "body": "Half a glass now is better than none. Treat yourself."},
+        {"title": "Refresh 🥒", "body": "A cool sip of water = instant little reset."},
+        {"title": "Hi bestie 💧", "body": "This is your cue to hydrate. You've got this."},
+        {"title": "Cheers to you 🥂", "body": "To water — the unbothered, glowing kind of self-care."},
+        {"title": "Tiny ritual 🤍", "body": "One glass, one deep breath. Lovely."},
+        {"title": "Glow secret ✨", "body": "Hydration from the inside is the real glow tip."},
+        {"title": "Midday sip 💗", "body": "Pause for water — your future self is grateful."},
+        {"title": "Keep flowing 🌊", "body": "Little sips through the day keep you feeling your best."},
+        {"title": "Soft check-in 🌼", "body": "Had water recently? Here's your gentle sign."},
+    ],
+    "coach_checkin": [
+        {"title": "Gentle check-in 🤍", "body": "Ask your coach anything — no question too small."},
+        {"title": "Here for you 💬", "body": "Your wellness bestie is one tap away."},
+        {"title": "Quick chat? 💫", "body": "Your coach loves hearing how you're doing."},
+        {"title": "Guidance anytime 🌿", "body": "Stuck on something? Your coach can help."},
+        {"title": "Your corner 💗", "body": "Someone's always in your corner — say hi to your coach."},
+        {"title": "Little nudge 🌼", "body": "A two-minute check-in can reset your whole day."},
+        {"title": "Wellness chat ✨", "body": "Your coach has tips tailored just for you."},
+        {"title": "Warm welcome 💬", "body": "Your coach is ready whenever you are."},
+        {"title": "Soft support 🕊️", "body": "Share a win or a worry — your coach is listening."},
+        {"title": "Keep going 💪", "body": "Your coach believes in you. Pop in and see."},
+        {"title": "Just checking 💗", "body": "Your coach wondered how you're feeling today."},
+    ],
+    "workout_reminder": [
+        {"title": "Gentle move 🧘‍♀️", "body": "Stretch, walk, dance — it all counts today."},
+        {"title": "Soft start 🌸", "body": "No pressure to be intense. Just move a little, beautifully."},
+        {"title": "You've got this 💗", "body": "Your plan's waiting whenever it feels good."},
+        {"title": "Energy boost ✨", "body": "Movement now = that lovely after-glow later."},
+        {"title": "Strong & soft 💪🏻", "body": "Consistency over intensity. You're doing great."},
+        {"title": "Little ritual 🕊️", "body": "Ten mindful minutes is a gift to yourself."},
+        {"title": "Move with love 💛", "body": "This isn't punishment — it's care. Enjoy it."},
+        {"title": "Fresh air? 🌿", "body": "A short walk counts as showing up today."},
+        {"title": "Flow time 🌊", "body": "Let's move gently and feel good afterwards."},
+        {"title": "Sunshine & steps ☀️", "body": "A little movement for a lot of good mood."},
+        {"title": "Your plan's ready 📋", "body": "Tap in whenever you're feeling it."},
+    ],
+    "streak_milestone": [
+        {"title": "{n} and glowing ✨", "body": "{n} days in. This is who you are now."},
+        {"title": "Big moment 🌟", "body": "{n}-day milestone! Soft, steady, unstoppable."},
+        {"title": "Celebrate you 🎀", "body": "{n} days of self-love. That's beautiful."},
+        {"title": "Proud of you 💗", "body": "{n} days of showing up. Look how far you've come."},
+    ],
+    "streak": [
+        {"title": "Still going 💗", "body": "{n} days strong. Keep that lovely momentum."},
+        {"title": "Streak alert 🌸", "body": "{n} days! Proud of your consistency, bestie."},
+    ],
+    "achievement": [
+        {"title": "Proud moment 🌟", "body": "You earned this one. Celebrate yourself today."},
+    ],
+    "discover_scan": [
+        {"title": "So easy 🥗", "body": "Tracking a meal is one photo away. Give it a go."},
+        {"title": "New habit 💗", "body": "Meal Scan makes logging effortless. Try it today."},
+        {"title": "Little tip 🌸", "body": "Snap, don't type — Meal Scan does the work for you."},
+        {"title": "Your superpower ✨", "body": "AI Meal Scan counts calories & macros from a photo."},
+        {"title": "Did you know? 💡", "body": "Caloria can spot a whole plate from one quick photo."},
+        {"title": "Explore a little 🌿", "body": "There's more inside than you've tried — take a peek."},
+    ],
+    "discover_plan": [
+        {"title": "Tailored for you 🌸", "body": "A plan that fits your goals — want to see it?"},
+        {"title": "Ready when you are 📋", "body": "Your custom workout plan is a tap away."},
+    ],
+    "trial_ending": [
+        {"title": "Heads-up, bestie 🌸", "body": "Your trial is almost over — enjoy it fully today."},
+        {"title": "Before it ends 💫", "body": "Try your AI Coach and Meal Scan while premium's open."},
+    ],
+}
+
+_SASSY_EXTRA: dict[str, list[str]] = {
+    "daily_motivation": [
+        "Romanticize your water bottle. Start there.",
+        "Today's forecast: 100% chance of you being that girl.",
+        "Be the main character. The extras don't log their meals.",
+        "Manifesting is cute. Logging is cuter.",
+        "Your goals texted. They said 'you up?'",
+        "Low effort today is still effort. We'll take it.",
+        "Normalize doing the small thing before the big feeling arrives.",
+        "Soft launch your comeback. Today works.",
+    ],
+    "meal_breakfast": [
+        "Breakfast: the original glow-up. Go eat.",
+        "Your body said 'girl, food?' and it has a point.",
+        "Log breakfast now or forget by lunch. We both know.",
+    ],
+    "meal_midday": [
+        "Lunch logged is lunch that counts. Make it official.",
+        "It's giving lunchtime. Snap it. 📸",
+    ],
+    "meal_dinner": [
+        "Last meal of the day — let's not ghost the food diary now.",
+        "Dinner logged = full day, no loose ends. Chic.",
+    ],
+    "meal_evening": ["Evening audit: did today's food make it into the app? 👀"],
+    "meal_log": ["The food diary is giving blank page. Fix that real quick."],
+    "hydration": [
+        "Hydrate or diedrate. Dramatic, but accurate.",
+        "Water you waiting for? (Sorry. Drink it anyway.)",
+        "POV: your water bottle is right there, judging you.",
+        "Be the plant you water. Start by drinking some.",
+        "Thirst trap idea: actually be hydrated.",
+        "Sip happens. Make it happen now. 💧",
+    ],
+    "workout_reminder": [
+        "Hot girl walk? Hot girl anything? Let's move.",
+        "Your workout's been on 'read' for a while now. 👀",
+        "10 minutes. That's it. Then you can be smug all day.",
+        "Your Pilates princess era won't start itself.",
+        "Stretch now or be a creaky little gremlin later.",
+        "The couch will still be there. The motivation might not.",
+        "Your body's down. Is your excuse?",
+    ],
+    "coach_checkin": [
+        "Your coach is typing… jk, but she's ready when you are.",
+        "Spill the tea to your coach. She won't judge. Promise.",
+        "Your coach knows your goals better than your ex ever did.",
+        "Need a pep talk? Your AI bestie has a whole folder.",
+        "Your coach has ideas and zero chill about your potential.",
+        "Two minutes with your coach beats doomscrolling. Try it.",
+    ],
+    "streak_milestone": [
+        "{n} days?? Who is she. (It's you. It's giving discipline.)",
+        "A {n}-day streak. In THIS economy. Legendary.",
+    ],
+    "streak": ["Streak intact. Character development: visible."],
+    "discover_scan": [
+        "Plot twist: the app does more than you've been using it for.",
+        "Tap around. Find your new favourite feature.",
+    ],
+    "discover_plan": [
+        "A workout plan with your name on it. Literally.",
+        "Your custom plan is in here being ignored. Rude.",
+    ],
+    "trial_ending": [
+        "Trial's almost up. Your glow doesn't have to be. 💗",
+        "Heads-up: premium era ending soon. No pressure, just a vibe check.",
+    ],
+}
+
+_ROAST_EXTRA: dict[str, list[str]] = {
+    "daily_motivation": [
+        "Day 1 of 'I'll start tomorrow.' Again. Iconic commitment.",
+        "Your goals called. They want to know if this is still a thing.",
+        "Manifesting results while doing nothing is a bold strategy.",
+        "The vision board is gorgeous. The follow-through, less so.",
+        "You said 'new me.' The old you is still answering the phone.",
+        "Discipline is free. You're just window shopping.",
+        "Your potential is tired of being described as 'so much.'",
+        "Thinking about it isn't cardio. Shocking, I know.",
+        "Your to-do list has trust issues. Prove it wrong.",
+        "The grind didn't start Monday. It's been 3 Mondays, allegedly.",
+        "You're one decision from being insufferably proud of yourself.",
+        "Consistency called in sick again. Weird how that keeps happening.",
+        "Big 'I'll do it later' energy. Later is judging you.",
+        "Your excuses have better attendance than you do.",
+        "We love a comeback. Starting… now? Please?",
+        "The bar is on the floor. Step over it. Icon behavior.",
+        "You have main-character potential and side-character habits.",
+        "Future you is doing great, btw. No thanks to right now.",
+        "Procrastination is an art. You're basically Picasso.",
+    ],
+    "hydration": [
+        "The water bottle is RIGHT THERE. We can see it.",
+        "Your houseplant is better hydrated than you. Embarrassing for us both.",
+        "Coffee is not water. I don't make the rules.",
+        "You've been 'about to drink water' for 3 hours now.",
+        "Thirst: ignored. Vibe: parched. Fix it.",
+        "Your skin filed a formal request for water.",
+        "Hydration is free. You're acting like it's a subscription.",
+        "The last time you drank water, dinosaurs roamed. Dramatic? Maybe.",
+        "Sip. It's not that deep. It IS that necessary.",
+        "Running on vibes and zero water again, I see.",
+        "Water you doing? Clearly not drinking it.",
+        "Even the app is thirsty on your behalf.",
+        "Your water intake left the chat. Bring it back.",
+        "One (1) sip. That's the whole ask. We believe in you. Barely.",
+    ],
+    "workout_reminder": [
+        "Your workout plan hired a private investigator.",
+        "The gym isn't going to haunt you. Your excuses will, though.",
+        "Your sneakers are collecting dust and resentment.",
+        "'Rest day' number 9 is looking a little suspicious.",
+        "Movement is free. Your excuses are working overtime, though.",
+        "The yoga mat rolled itself up out of boredom.",
+        "Your step count is giving 'bedroom to fridge.' Ambitious.",
+        "Your workout plan left you on read. Full circle.",
+        "10 minutes. You spend longer picking something to watch.",
+        "The treadmill texted: 'u coming or nah?'",
+        "Future you wanted strong. Present you wants a nap. Standoff.",
+        "Your gym bag is purely decorative at this point.",
+        "Stretch, bestie. You creak when you stand up.",
+    ],
+    "coach_checkin": [
+        "Your coach has advice and you have unread messages. Classic.",
+        "Your AI bestie is talking to herself at this point.",
+        "Ghosting your coach is wild. She's literally free.",
+        "Your coach drafted a whole plan. You drafted an excuse.",
+        "The coach chat is giving 'seen 3 days ago.'",
+        "Your coach knows your goals. You, apparently, forgot them.",
+        "Two minutes with your coach or two hours of scrolling. Bold pick.",
+        "Your coach is not clingy, just correct. Open the chat.",
+        "Your AI bestie has receipts and you have avoidance.",
+        "Your coach: available 24/7. You: busy doing 'stuff.'",
+        "The wisdom is right there. You're window shopping again.",
+        "Your coach would love to help with the goals you ghosted.",
+        "Imagine having a free coach and using vibes instead.",
+        "Your coach sent a follow-up to the follow-up.",
+    ],
+    "streak_milestone": [
+        "{n} days? Suspicious. Who are you and what did you do with you?",
+        "A {n}-day streak. The bar was on the floor and you LEAPT.",
+        "Consistency? From you? The plot thickens.",
+        "{n} days straight. Somebody check if you're okay (you're great).",
+        "Character development alert. We're a little stunned, honestly.",
+        "A {n}-day streak this clean? Show-off. (Keep going.)",
+    ],
+    "streak": [
+        "A streak. Groundbreaking. Genuinely — don't ruin it.",
+        "Still going? Who hurt the old you. We love this.",
+        "Consistency looks weird on you. Weirdly good. Continue.",
+        "The streak lives. Low expectations, exceeded.",
+    ],
+    "achievement": [
+        "A badge? For you? Bold of the app to assume. (Deserved.)",
+        "Achievement unlocked. Reluctantly impressed.",
+        "You earned a badge. The app is as shocked as you are.",
+    ],
+    "discover_scan": [
+        "There's a whole app here. You've seen, like, the lobby.",
+        "Tapping around won't hurt you. Commitment issues, though?",
+        "The feature you need is right here, being ignored. Rude.",
+        "You use 10% of this app. Bold minimalism.",
+        "Explore the app or keep guessing. Your call, detective.",
+        "New feature just dropped. You: 'anyway.'",
+        "The app has layers. You have a comfort zone. Expand.",
+    ],
+    "discover_plan": [
+        "Your custom plan exists. You're just pretending it doesn't.",
+        "A workout plan with your name on it, gathering dust.",
+        "The plan is made. The using of the plan? TBD, apparently.",
+        "Your plan is ready and waiting. Unlike your motivation. (Kidding.)",
+    ],
+    "meal_breakfast": [
+        "Breakfast was hours ago. The app wouldn't know.",
+        "Skipping the log again? Consistency: negative. Impressive.",
+    ],
+    "meal_midday": [
+        "Lunch happened in secret, apparently. Classified.",
+        "The food diary is emptier than a Monday gym.",
+    ],
+    "meal_dinner": [
+        "Dinner logged: never. Streak of avoidance: strong.",
+        "You and the log button are in a situationship.",
+    ],
+    "meal_evening": [
+        "Today's diary is giving 'blank canvas.' Not the art we wanted.",
+        "Zero entries today. Minimalism, but unhelpful.",
+    ],
+    "meal_log": [
+        "The 'log meal' button filed a complaint.",
+        "Your food diary is writing fanfiction at this point.",
+    ],
+    "trial_ending": [
+        "Your free trial is speed-running its final day. Just saying.",
+        "Trial's almost up. The glow-up doesn't have to be. 💗",
+        "Heads-up: premium era wrapping soon. No pressure, pure facts.",
+        "Your trial is on its last episode. Finale energy.",
+    ],
+    "sub_trial": [
+        "Premium's all yours right now and you're barely touching it. Bold.",
+        "Your trial is glowing. You're observing it from afar?",
+    ],
+    "sub_premium_unused": [
+        "You pay for premium and use it like a free app. Iconic restraint.",
+        "Premium features, fully ignored. The app is a little hurt.",
+    ],
+    "sub_inactive": [
+        "Your Caloria access is still here, being dramatically unused.",
+        "Premium misses you. It's not clingy, it's correct.",
+    ],
+    "reengage_24h": [
+        "Oh good, you're alive. The app was THIS close to worrying.",
+        "Welcome back to the app you downloaded for a reason, bestie.",
+    ],
+    "reengage_3d": ["A few days off? Fine. Dramatic reunion now, please."],
+    "reengage_workout": [
+        "Your workout plan assumed you moved abroad. Surprise it.",
+        "The sneakers staged an intervention. Just come back.",
+    ],
+    "reengage_meal": [
+        "The food diary wrote a 'where are you' note.",
+        "Your meals have been off the record for days. Scandalous.",
+    ],
+    "reengage_coach": [
+        "Your coach is doing stand-up to an empty room. Come back.",
+        "The coach chat is a ghost town with your name on it.",
+    ],
+    "reengage_scan": [
+        "Meal Scan is bored. Give it a photo to obsess over.",
+        "The camera misses your lunch pics. Fire it up.",
+    ],
+}
+
+# Merge the supplemental variety in (ADD only — approved copy above is preserved).
+for _pool, _extra in ((_SWEET, _SWEET_EXTRA), (_SASSY, _SASSY_EXTRA), (_ROAST, _ROAST_EXTRA)):
+    for _k, _v in _extra.items():
+        _pool.setdefault(_k, []).extend(_v)
+
+
 # Short title tags paired with the sassy/roast one-liner bodies (rotated by seed).
 _TITLE_TAGS = {
     "sweet": ["Caloria 💗", "Hi gorgeous ✨", "Soft reminder 🌸"],
