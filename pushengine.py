@@ -530,6 +530,53 @@ def _finalize(user_id: int, dedup_key: str, status: str, attempted: int, deliver
             (status, attempted, delivered, detail[:200], user_id, dedup_key))
 
 
+# ---------------------------------------------------------------------------
+# AUTOMATIC tone rotation (there is NO user-facing tone choice). Active users cycle
+# 2 Sweet : 1 Sassy; highly-engaged users get a more playful Sweet/Sassy/Sassy mix.
+# Inactive users are ALWAYS Sweet (forced in evaluate_user). Roast copy is retained
+# in the library but is NEVER auto-scheduled, so re-engagement can never sound mean.
+# The position advances only after a SUCCESSFUL delivery (in send_due), so the cadence
+# survives restarts and never resets on app open.
+# ---------------------------------------------------------------------------
+_ROTATION_NORMAL = ("sweet", "sweet", "sassy")
+_ROTATION_ENGAGED = ("sweet", "sassy", "sassy")
+
+
+def _engaged(sig: dict) -> bool:
+    """Highly engaged = meaningfully active today AND a real habit signal."""
+    return bool(sig.get("active_today") and (
+        (sig.get("streak") or 0) >= 3 or (sig.get("meals_total") or 0) > 0
+        or sig.get("did_workout") or sig.get("used_coach")))
+
+
+def _rotation_cycle(sig: dict):
+    return _ROTATION_ENGAGED if _engaged(sig) else _ROTATION_NORMAL
+
+
+def _rotation_pos(user_id: int) -> int:
+    with db.cursor() as c:
+        row = c.execute("SELECT pos FROM push_rotation WHERE user_id=?", (user_id,)).fetchone()
+    return int(row["pos"]) if row else 0
+
+
+def rotation_tone(user_id: int, sig: dict) -> str:
+    """Tone for this user's CURRENT rotation position (read-only — no advance)."""
+    cycle = _rotation_cycle(sig)
+    return cycle[_rotation_pos(user_id) % len(cycle)]
+
+
+def advance_rotation(user_id: int, tone_used: str) -> None:
+    """Advance the rotation AFTER a successful delivery. Idempotent upsert; a failed
+    delivery never calls this, so it can't consume the next tone."""
+    with db.cursor() as c:
+        c.execute(
+            "INSERT INTO push_rotation (user_id, pos, last_tone, updated_at) "
+            "VALUES (?, 1, ?, datetime('now')) "
+            "ON CONFLICT(user_id) DO UPDATE SET pos=pos+1, last_tone=excluded.last_tone, "
+            "updated_at=datetime('now')",
+            (user_id, tone_used))
+
+
 def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = None,
                   prefs: dict | None = None, sig: dict | None = None,
                   force_slots: bool = False, ignore_cap: bool = False,
@@ -547,7 +594,8 @@ def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = 
     if pushprefs.in_quiet_hours(prefs, now_local):
         return []
     sig = sig if sig is not None else signals(user_id, row)
-    tone = prefs.get("tone") or config.PUSH_DEFAULT_TONE   # copy personality
+    rot_tone = rotation_tone(user_id, sig)   # AUTOMATIC personality for active users
+    inactive = sig.get("reengage_tier") is not None
     marketing_used = _marketing_sent_last_day(user_id)
     marketing_cap = _marketing_cap_for(user_id)   # ADAPTIVE (ignorers get fewer)
     seed = (now_local.timetuple().tm_yday + user_id)
@@ -583,14 +631,17 @@ def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = 
             continue
         ctx = trig.get("ctx", lambda s: {})(sig)
         ctx.setdefault("name", sig.get("name", ""))
-        # The 14-day re-engagement message is ALWAYS warm/neutral — never sassy/roast.
-        msg_tone = "sweet" if copy_key == "reengage_14d" else tone
+        # Inactive users, essential notices, and the 14-day tier are ALWAYS Sweet
+        # (supportive, never sarcastic). Everyone else follows the automatic rotation.
+        forced_sweet = inactive or trig.get("essential") or copy_key == "reengage_14d"
+        msg_tone = "sweet" if forced_sweet else rot_tone
         msg = pushcopy.pick(copy_key, tone=msg_tone, seed=seed, ctx=ctx)
         if not msg:
             continue
         due.append({"trigger": trig, "dedup_key": dedup_key, "msg": msg,
                     "category": cat, "link": link, "marketing": is_marketing,
-                    "priority": trig.get("priority", 99)})
+                    "priority": trig.get("priority", 99),
+                    "tone": msg_tone, "rotation": (not forced_sweet)})
     return due
 
 
@@ -617,9 +668,13 @@ def send_due(user_id: int, due: list[dict], max_per_user: int = 3) -> int:
         delivered = int(res.get("delivered", 0))
         status = "sent" if delivered > 0 else "failed"
         _finalize(user_id, item["dedup_key"], status, int(res.get("attempted", 0)), delivered,
-                  f"configured={res.get('configured')}")
+                  f"configured={res.get('configured')} detail={res.get('detail','')}")
         if delivered > 0:
             sent += 1
+            # Advance the tone rotation ONLY on a successful rotation delivery, so a
+            # failed send never consumes the next tone (sweet-forced sends don't rotate).
+            if item.get("rotation"):
+                advance_rotation(user_id, item.get("tone", "sweet"))
     return sent
 
 
@@ -687,17 +742,28 @@ def send_test(user_id: int, category: str | None = None) -> dict:
                   "(user_id, category, trigger_key, dedup_key, title, body, deep_link, status) "
                   "VALUES (?,?,?,?,?,?,?, 'queued')",
                   (user_id, cat, "test", dedup, msg["title"], msg["body"], link))
+    env = "sandbox" if config.APNS_USE_SANDBOX else "production"
     if not tokens:
         _finalize(user_id, dedup, "skipped", 0, 0, "no device tokens")
+        print(f"[caloria][push][test] user={user_id} env={env} NO TOKENS → nothing to send")
         return {"attempted": 0, "delivered": 0, "configured": __import__("apns").sendable(),
-                "note": "no device tokens for this user in the current environment"}
+                "sent": False, "detail": "no_device_tokens",
+                "note": "No device token registered for this account in the current APNs "
+                        f"environment ({env}). Open the app, allow notifications, then retry."}
     res = push.send_to_tokens(tokens, msg["title"], msg["body"],
                               payload_extra={"link": link, "category": cat, "d": dedup},
                               collapse_id="test")
     delivered = int(res.get("delivered", 0))
+    detail = res.get("detail", "")
     _finalize(user_id, dedup, "sent" if delivered else "failed",
-              int(res.get("attempted", 0)), delivered, f"configured={res.get('configured')}")
-    return {**res, "title": msg["title"], "body": msg["body"], "link": link, "category": cat}
+              int(res.get("attempted", 0)), delivered,
+              f"configured={res.get('configured')} detail={detail}")
+    # Clear diagnostic log of the real APNs outcome (not a false success).
+    print(f"[caloria][push][test] user={user_id} env={env} tokens={len(tokens)} "
+          f"attempted={res.get('attempted')} delivered={delivered} "
+          f"configured={res.get('configured')} detail='{detail}'")
+    return {**res, "sent": delivered > 0, "title": msg["title"], "body": msg["body"],
+            "link": link, "category": cat}
 
 
 def stats(limit: int = 50) -> dict:

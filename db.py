@@ -249,6 +249,18 @@ def init_db() -> None:
                 updated_at            TEXT DEFAULT CURRENT_TIMESTAMP
             )"""
         )
+        # Per-user AUTOMATIC tone rotation state (no user-facing tone choice). `pos`
+        # advances only after a notification is successfully delivered (see
+        # pushengine), so the Sweet/Sweet/Sassy cadence survives app + backend
+        # restarts and never resets when the user opens the app.
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS push_rotation (
+                user_id     INTEGER PRIMARY KEY,
+                pos         INTEGER NOT NULL DEFAULT 0,  -- cycle index (monotonic)
+                last_tone   TEXT,                        -- last delivered tone
+                updated_at  TEXT DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
         # PUSH delivery history + idempotency. dedup_key = category/trigger + period
         # (date or ISO-week); the UNIQUE(user_id, dedup_key) index makes every send
         # claim its slot exactly once (INSERT OR IGNORE), so a scheduler restart or a

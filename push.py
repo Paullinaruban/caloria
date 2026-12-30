@@ -51,15 +51,26 @@ def send_to_tokens(tokens: list[str], title: str, body: str,
                    payload_extra: dict | None = None,
                    collapse_id: str | None = None) -> dict:
     """Send to the given tokens, prune any Apple reports dead, and return a summary."""
+    configured = apns.sendable()
     results = apns.send(tokens, title, body, payload_extra=payload_extra, collapse_id=collapse_id)
     delivered = sum(1 for r in results if r.ok)
     pruned = 0
+    detail = ""
     for r in results:
         if r.should_delete:
             delete_token(r.token)
             pruned += 1
+    if delivered == 0:
+        if not configured:
+            detail = "apns_not_configured"
+        elif not tokens:
+            detail = "no_device_tokens"
+        else:
+            # Surface the first real APNs failure reason (status + Apple reason).
+            bad = next((r for r in results if not r.ok), None)
+            detail = f"apns {bad.status} {bad.reason}".strip() if bad else "no_result"
     return {"attempted": len(results), "delivered": delivered, "pruned": pruned,
-            "configured": apns.sendable()}
+            "configured": configured, "detail": detail}
 
 
 def broadcast(title: str, body: str, collapse_id: str | None = None) -> dict:

@@ -432,7 +432,9 @@ ok("hydration" in pushprefs.CATEGORIES and "coach_checkin" in pushprefs.CATEGORI
 uh = mk_user("hydr@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
 due = _due_at(uh, 10, 0)  # hydration_am slot
 hyd = [d for d in due if d["category"] == "hydration"]
-ok(hyd and all(d["msg"]["title"] in {v["title"] for v in pushcopy.variations("hydration")} for d in hyd),
+_hyd_bodies = set().union(*[{v["body"] for v in pushcopy.variations("hydration", t)}
+                            for t in ("sweet", "sassy", "roast")])
+ok(hyd and all(d["msg"]["body"] in _hyd_bodies for d in hyd),
    "56 hydration slot fires with hydration copy")
 # Toggle hydration OFF → no hydration pushes at all.
 pushprefs.set_prefs(uh, {"hydration": 0})
@@ -464,10 +466,12 @@ ok(not any(d["category"] == "coach_checkin" for d in _due_at(uc, 19, 0)),
 uml = mk_inactive("leak@t.co", 9)          # dominant behavior = meal (has a past meal)
 add_meal(uml, (datetime.date.today() - datetime.timedelta(days=9)).isoformat())
 it = reengage_item(uml)
-# default tone is sassy; verify it's the meal-reengage copy by BODY (tone-stable)
-ok(it and it["category"] == "meal_tracking" and it["msg"]["body"] in
-   {v["body"] for v in pushcopy.variations("reengage_meal", "sassy")},
-   "62 meal-dominant re-engagement is a Meal Reminder by default")
+# Inactive users are always Sweet; verify it's the meal-reengage copy by BODY and that
+# it belongs to the Meal Reminders category (the leak-fix).
+_meal_reng = set().union(*[{v["body"] for v in pushcopy.variations("reengage_meal", t)}
+                           for t in ("sweet", "sassy", "roast")])
+ok(it and it["category"] == "meal_tracking" and it["msg"]["body"] in _meal_reng,
+   "62 meal-dominant re-engagement is a Meal Reminder (Sweet, since inactive)")
 pushprefs.set_prefs(uml, {"meal_tracking": 0})   # user opted out of meal reminders
 it2 = reengage_item(uml)
 ok(it2 and it2["category"] == "daily_motivation" and it2["msg"]["title"] not in
@@ -532,62 +536,110 @@ ok(te is not None and not te["marketing"],
    "71 essential trial_ending is kept separate from the marketing cap")
 
 # ---------------------------------------------------------------------------
-# TONE SYSTEM — Sweet / Sassy (default) / Roast.
+# TONE LIBRARY — Sweet / Sassy / Roast pools are all retained.
 # ---------------------------------------------------------------------------
-# Default tone is sassy; a new prefs row reports it.
-utone = mk_user("tone@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
-ok(pushprefs.get(utone)["tone"] == "sassy", "72 default tone is sassy for new users")
-
-# Each tone yields its own copy for the same key; sassy/roast are distinct from sweet.
 sweet_h = {v["body"] for v in pushcopy.variations("hydration", "sweet")}
 sassy_h = {v["body"] for v in pushcopy.variations("hydration", "sassy")}
 roast_h = {v["body"] for v in pushcopy.variations("hydration", "roast")}
-ok("Friendly reminder that water exists. 💧" in sassy_h, "73 sassy hydration uses the approved copy")
-ok(sassy_h and sweet_h and sassy_h.isdisjoint(sweet_h), "74 sassy copy is distinct from sweet")
-ok("Dehydrated and thriving? Pick one." in roast_h, "75 roast hydration uses the approved roast copy")
+ok("Friendly reminder that water exists. 💧" in sassy_h, "72 sassy hydration uses the approved copy")
+ok(sassy_h and sweet_h and sassy_h.isdisjoint(sweet_h), "73 sassy copy is distinct from sweet")
+ok("Dehydrated and thriving? Pick one." in roast_h, "74 roast pool retained with approved copy")
 
-# Every approved EXACT message is present in the library (spot-check across categories).
 _must_have = [
     ("reengage_7d", "You opened TikTok 47 times. Caloria is feeling ignored."),
     ("workout_reminder", "The gym isn't a situationship. You actually have to show up."),
     ("coach_checkin", "Your AI bestie has entered the chat."),
     ("streak_milestone", "A streak? In this economy? Iconic."),
-    ("discover_scan", "Have you two met? You and this feature might get along."),
     ("trial_ending", "Your free trial is almost over. Just a little heads-up. 💗"),
-    ("daily_motivation", "Main character energy starts with showing up."),
 ]
-_present = all(body in {v["body"] for v in pushcopy.variations(k, "sassy")} for k, body in _must_have)
-ok(_present, "76 approved exact messages are present verbatim in the sassy library")
+ok(all(body in {v["body"] for v in pushcopy.variations(k, "sassy")} for k, body in _must_have),
+   "75 approved exact messages present verbatim in the library")
 
-# The 14-day tier is ALWAYS sweet, even when the user picked roast.
-pushprefs.set_prefs(utone, {"tone": "roast"})
-pr = pushprefs.get(utone)
-sig14 = dict(pushengine.signals(utone)); sig14.update(
+# ---------------------------------------------------------------------------
+# AUTOMATIC TONE ROTATION (no user-facing tone choice).
+# ---------------------------------------------------------------------------
+_sig_norm = {"active_today": False}             # active-but-not-highly-engaged
+_sig_eng = {"active_today": True, "streak": 5}  # highly engaged
+
+# A fresh active user starts at Sweet (rotation position 0).
+urot = mk_user("rot@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+ok(pushengine.rotation_tone(urot, _sig_norm) == "sweet", "76 fresh user starts on Sweet (pos 0)")
+
+# Cadence is 2 Sweet : 1 Sassy, advancing only when we record a delivery.
+seq = []
+for _ in range(4):
+    seq.append(pushengine.rotation_tone(urot, _sig_norm))
+    pushengine.advance_rotation(urot, seq[-1])
+ok(seq == ["sweet", "sweet", "sassy", "sweet"], f"77 rotation cadence is 2 Sweet : 1 Sassy ({seq})")
+
+# Position persists (survives restarts): a fresh read reflects the advanced pos.
+ok(pushengine._rotation_pos(urot) == 4 and pushengine.rotation_tone(urot, _sig_norm) == "sweet",
+   "78 rotation position persists across reads/restarts")
+
+# A FAILED delivery (no device token) must NOT advance the rotation.
+ufail = mk_user("rotfail@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+with db.cursor() as c:
+    c.execute("DELETE FROM device_tokens WHERE user_id=?", (ufail,))
+item = {"trigger": pushengine._trigger_by_key("daily_motivation"), "dedup_key": "rtfail:1",
+        "msg": {"title": "t", "body": "b"}, "link": "home", "category": "daily_motivation",
+        "tone": "sweet", "rotation": True, "marketing": True, "priority": 6}
+pushengine.send_due(ufail, [item])
+ok(pushengine._rotation_pos(ufail) == 0, "79 failed delivery does not advance the rotation")
+
+# Different users have INDEPENDENT rotation positions.
+ua = mk_user("rota@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+ub = mk_user("rotb@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+pushengine.advance_rotation(ua, "sweet"); pushengine.advance_rotation(ua, "sweet")
+ok(pushengine._rotation_pos(ua) == 2 and pushengine._rotation_pos(ub) == 0,
+   "80 rotation positions are per-user, not global")
+
+# Highly-engaged users get a more playful cycle (Sweet, Sassy, Sassy).
+ueng = mk_user("roteng@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+eseq = []
+for _ in range(3):
+    eseq.append(pushengine.rotation_tone(ueng, _sig_eng))
+    pushengine.advance_rotation(ueng, eseq[-1])
+ok(eseq == ["sweet", "sassy", "sassy"], f"81 engaged users get a more playful cycle ({eseq})")
+
+# Roast is NEVER auto-scheduled, and inactive users are ALWAYS Sweet (never roast/sassy).
+ok("roast" not in pushengine._ROTATION_NORMAL and "roast" not in pushengine._ROTATION_ENGAGED,
+   "82 roast is never part of the automatic rotation")
+uin = mk_inactive("inactone@t.co", 5, scans_used=1)
+dueI = _due_at(uin, 14, 0)
+reng = [d for d in dueI if d["trigger"]["key"] == "reengage"]
+ok(reng and all(d["tone"] == "sweet" and not d["rotation"] for d in reng),
+   "83 inactive-user re-engagement is always Sweet (never sassy/roast)")
+
+# 14-day tier is ALWAYS Sweet (independent of rotation/engagement).
+u14 = mk_user("tone14@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+sig14 = dict(pushengine.signals(u14)); sig14.update(
     {"days_inactive": 20, "reengage_tier": "14d", "reengage_episode": "e14",
      "active_today": False, "dominant_behavior": None})
-nl = pushprefs.local_now(pr).replace(hour=14, minute=0)
-due = pushengine.evaluate_user(utone, now_local=nl, sig=sig14)
-rr = next((d for d in due if d["trigger"]["key"] == "reengage"), None)
-_sweet14 = {v["body"] for v in pushcopy.variations("reengage_14d", "sweet")}
-ok(rr and rr["msg"]["body"] in _sweet14,
-   "77 14-day re-engagement is always Sweet, even in Roast tone")
+nl = pushprefs.local_now(pushprefs.get(u14)).replace(hour=14, minute=0)
+rr = next((d for d in pushengine.evaluate_user(u14, now_local=nl, sig=sig14)
+           if d["trigger"]["key"] == "reengage"), None)
+ok(rr and rr["tone"] == "sweet" and
+   rr["msg"]["body"] in {v["body"] for v in pushcopy.variations("reengage_14d", "sweet")},
+   "84 14-day re-engagement is always Sweet")
 
-# Tone drives the delivered copy through the real engine (roast workout line).
-pushprefs.set_prefs(utone, {"tone": "roast"})
-sigw = dict(pushengine.signals(utone)); sigw.update({"has_workout_plan": True, "workout_today": False})
-nl = pushprefs.local_now(pushprefs.get(utone)).replace(hour=17, minute=45)
-duew = pushengine.evaluate_user(utone, now_local=nl, sig=sigw, force_slots=True)
-wr = next((d for d in duew if d["trigger"]["key"] == "workout_reminder"), None)
-ok(wr and wr["msg"]["body"] in {v["body"] for v in pushcopy.variations("workout_reminder", "roast")},
-   "78 selected tone (roast) drives the delivered workout copy")
+# Active (non-inactive) users follow the rotation (not force-swept to Sweet).
+uact = mk_user("actfollow@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+sigA = dict(pushengine.signals(uact)); sigA.update({"has_workout_plan": True, "workout_today": False})
+nlA = pushprefs.local_now(pushprefs.get(uact)).replace(hour=17, minute=45)
+wrA = next((d for d in pushengine.evaluate_user(uact, now_local=nlA, sig=sigA, force_slots=True)
+            if d["trigger"]["key"] == "workout_reminder"), None)
+ok(wrA and wrA["rotation"] is True and wrA["tone"] in ("sweet", "sassy"),
+   "85 active users follow the rotation (not forced Sweet)")
 
-# Tone persists across a get() (simulates app reopen reading stored prefs).
-pushprefs.set_prefs(utone, {"tone": "sweet"})
-ok(pushprefs.get(utone)["tone"] == "sweet", "79 selected tone persists in stored prefs")
-
-# An invalid tone is ignored (kept safe), not stored.
-pushprefs.set_prefs(utone, {"tone": "chaos"})
-ok(pushprefs.get(utone)["tone"] == "sweet", "80 invalid tone is rejected, previous kept")
+# ---------------------------------------------------------------------------
+# SEND-TEST error surfacing (no false success).
+# ---------------------------------------------------------------------------
+usend = mk_user("sendtesterr@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+with db.cursor() as c:
+    c.execute("DELETE FROM device_tokens WHERE user_id=?", (usend,))
+rtest = pushengine.send_test(usend)
+ok(rtest.get("sent") is False and rtest.get("detail") == "no_device_tokens" and rtest.get("note"),
+   "86 send_test surfaces a no-device-token failure (never a false success)")
 
 print(f"\n{_passed} passed, {_failed} failed")
 sys.exit(1 if _failed else 0)

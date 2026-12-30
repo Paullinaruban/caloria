@@ -1291,12 +1291,13 @@ class Handler(BaseHTTPRequestHandler):
         u = self._user()
         if not u:
             return self._send(401, {"error": "login required"})
+        # Tone is now chosen AUTOMATICALLY by the rotation engine — it is intentionally
+        # NOT a user-settable preference, so "tone" is not accepted here.
         changes = {k: v for k, v in (data or {}).items()
                    if k in ("master", *pushprefs.CATEGORIES, "quiet_start", "quiet_end",
-                            "timezone", "tone")}
+                            "timezone")}
         prefs = pushprefs.set_prefs(u["id"], changes) if changes else pushprefs.get(u["id"])
-        self._send(200, {"ok": True, "prefs": prefs, "categories": list(pushprefs.CATEGORIES),
-                         "tones": list(pushprefs.VALID_TONES)})
+        self._send(200, {"ok": True, "prefs": prefs, "categories": list(pushprefs.CATEGORIES)})
 
     def _app_push_test(self, data):
         """Send ONE sample notification to the CALLER'S OWN devices for on-device
