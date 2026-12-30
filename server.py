@@ -1391,8 +1391,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True,
                                     **pushengine.debug_simulate(u["id"], days,
                                                                 respect_quiet=respect_quiet)})
+        if action == "report":
+            # READ-ONLY: per-category eligible/skipped + reason for THIS user, right now.
+            return self._send(200, {"ok": True, **pushengine.evaluate_explain(u["id"])})
         return self._send(400, {"error": "unknown action",
-                                "actions": ["list", "fire", "simulate", "reset"]})
+                                "actions": ["list", "fire", "simulate", "reset", "report"]})
 
     def _app_push_unregister(self, data):
         """Remove ONE device's APNs token on logout (app-gated). Deletes only the given

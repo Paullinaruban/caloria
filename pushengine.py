@@ -678,6 +678,82 @@ def send_due(user_id: int, due: list[dict], max_per_user: int = 3) -> int:
     return sent
 
 
+# Trigger key -> the user-facing category label it rolls up to (for reporting).
+_REPORT_CATEGORY = {
+    "meal_breakfast": "Meal", "meal_midday": "Meal", "meal_dinner": "Meal",
+    "meal_evening": "Meal", "activate_first_meal": "Meal", "first_meal": "Meal",
+    "hydration_am": "Hydration", "hydration_noon": "Hydration", "hydration_pm": "Hydration",
+    "workout_reminder": "Workout", "workout_completed": "Workout", "activate_workout_plan": "Workout",
+    "coach_checkin": "AI Coach", "discover_coach": "AI Coach", "first_coach": "AI Coach",
+    "daily_motivation": "Daily Motivation", "reengage": "Re-engagement",
+    "streak_milestone": "Streaks", "achievement": "Streaks", "welcome_back": "Streaks",
+    "discover_scan": "Feature Discovery", "welcome": "Feature Discovery",
+    "incomplete_onboarding": "Feature Discovery",
+    "trial_ending": "Subscription", "sub_new_subscriber": "Subscription",
+    "sub_trial": "Subscription", "sub_premium_unused": "Subscription", "sub_inactive": "Subscription",
+}
+
+
+def evaluate_explain(user_id: int, now_local: datetime.datetime | None = None) -> dict:
+    """READ-ONLY diagnostic: run the real decision gates for a user and report, per
+    trigger, whether it is ELIGIBLE or SKIPPED and exactly why. Sends nothing, mutates
+    nothing. Mirrors evaluate_user's gate order so 'no category is silently disabled'
+    and 'no duplicates' are directly verifiable in production."""
+    prefs = pushprefs.get(user_id)
+    now_local = now_local or pushprefs.local_now(prefs)
+    sig = signals(user_id)
+    master = bool(prefs.get("master", 1))
+    quiet = pushprefs.in_quiet_hours(prefs, now_local)
+    rot = rotation_tone(user_id, sig)
+    inactive = sig.get("reengage_tier") is not None
+    mkt_used = _marketing_sent_last_day(user_id)
+    mkt_cap = _marketing_cap_for(user_id)
+    rows, mkt_pending = [], 0
+    for trig in sorted(TRIGGERS, key=lambda t: t.get("priority", 99)):
+        resolved = trig["resolve"](sig, prefs) if "resolve" in trig else None
+        cat = resolved["category"] if resolved else trig["category"]
+        key = trig["key"]
+        label = _REPORT_CATEGORY.get(key, cat)
+        status, reason = "eligible", ""
+        if not master:
+            status, reason = "skipped", "master switch OFF"
+        elif quiet:
+            status, reason = "skipped", "quiet hours"
+        elif not pushprefs.category_enabled(prefs, cat):
+            status, reason = "skipped", f"category '{cat}' turned off"
+        elif trig["kind"] == "slot" and not _slot_due(trig, now_local):
+            h, m = trig["at"]
+            status, reason = "skipped", f"outside time window ({h:02d}:{m:02d} +{_SLOT_WINDOW_H}h)"
+        else:
+            try:
+                rel = bool(trig["relevant"](sig, now_local))
+            except Exception:  # noqa: BLE001
+                rel = False
+            if not rel:
+                status, reason = "skipped", "condition not met for this user right now"
+            else:
+                is_mkt = (cat in pushprefs.MARKETING_CATEGORIES) and not trig.get("essential")
+                dedup = f"{key}:{trig['period'](sig, now_local)}"
+                if is_mkt and (mkt_used + mkt_pending) >= mkt_cap:
+                    status, reason = "skipped", f"marketing cap reached ({mkt_cap}/day)"
+                elif _already_handled(user_id, dedup):
+                    status, reason = "skipped", "already sent this period (dedup)"
+                else:
+                    reason = "would deliver on the next scheduler tick"
+                    if is_mkt:
+                        mkt_pending += 1
+        rows.append({"category": label, "trigger": key, "status": status, "reason": reason})
+    eligible = [r for r in rows if r["status"] == "eligible"]
+    return {
+        "user_id": user_id, "now_local": now_local.strftime("%Y-%m-%d %H:%M %Z"),
+        "master": master, "in_quiet_hours": quiet, "rotation_tone_now": rot,
+        "inactive_tier": sig.get("reengage_tier"), "marketing_used_today": mkt_used,
+        "marketing_cap": mkt_cap, "eligible_count": len(eligible),
+        "eligible": [r["category"] + "/" + r["trigger"] for r in eligible],
+        "triggers": rows,
+    }
+
+
 def _candidate_user_ids() -> list[int]:
     """Users with at least one device token in the current environment. Restricted to
     PUSH_TEST_USER_IDS when that safety list is set."""
@@ -708,6 +784,12 @@ def process_all(max_total: int | None = None) -> dict:
                 summary["skipped_users"] += 1
                 continue
             due = evaluate_user(uid, row=row)
+            # Staged rollout: when a test-user allowlist is set, log a per-category
+            # breakdown so execution is auditable in production (test accounts only).
+            if config.PUSH_TEST_USER_IDS:
+                due_cats = sorted({_REPORT_CATEGORY.get(d["trigger"]["key"], d["category"]) for d in due})
+                print(f"[caloria][push] eval user={uid} due={len(due)} "
+                      f"categories={due_cats or '[]'}")
             n = send_due(uid, due, max_per_user=min(3, budget))
             summary["sent"] += n
             budget -= n
@@ -1082,8 +1164,10 @@ def run_scheduler(interval_seconds: int | None = None):
         try:
             if config.push_campaigns_ready():
                 result = process_all()
-                if result.get("sent"):
-                    print(f"[caloria][push] tick sent {result}")
+                # Heartbeat every tick (not only when something sent) so production
+                # logs prove the scheduler is alive and evaluating.
+                scope = f"test_users={sorted(config.PUSH_TEST_USER_IDS)}" if config.PUSH_TEST_USER_IDS else "ALL users"
+                print(f"[caloria][push] tick ran ({scope}): {result}")
         except Exception as e:  # noqa: BLE001
             print(f"[caloria][push] scheduler error: {e}")
         time.sleep(interval)

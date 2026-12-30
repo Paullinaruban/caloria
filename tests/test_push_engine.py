@@ -686,5 +686,24 @@ for _k, _opts in pushcopy._VARIANTS["roast"].items():
             _bad.append((_k, _t))
 ok(not _bad, f"89 roast copy never shames body/food/appearance ({_bad})")
 
+# ---------------------------------------------------------------------------
+# evaluate_explain — read-only per-category eligibility report (staged-rollout aid).
+# ---------------------------------------------------------------------------
+uexp = mk_user("explain@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+_noon = pushprefs.local_now(pushprefs.get(uexp)).replace(hour=14, minute=0)  # avoid quiet hours
+rep = pushengine.evaluate_explain(uexp, now_local=_noon)
+_labels = {r["category"] for r in rep["triggers"]}
+ok(rep["triggers"] and {"Meal", "Hydration", "Workout", "AI Coach", "Daily Motivation",
+                        "Streaks", "Feature Discovery", "Subscription", "Re-engagement"} <= _labels,
+   "90 evaluate_explain reports all 9 user-facing categories")
+ok(all(r["status"] in ("eligible", "skipped") and r["reason"] for r in rep["triggers"]),
+   "91 every trigger has a status + a reason (nothing silently disabled)")
+# Turning a category off shows as an explicit skip reason, not a silent drop.
+pushprefs.set_prefs(uexp, {"hydration": 0})
+rep2 = pushengine.evaluate_explain(uexp, now_local=_noon)
+_hyd = [r for r in rep2["triggers"] if r["category"] == "Hydration"]
+ok(_hyd and all(r["status"] == "skipped" and "turned off" in r["reason"] for r in _hyd),
+   "92 a disabled category reports an explicit 'turned off' skip reason")
+
 print(f"\n{_passed} passed, {_failed} failed")
 sys.exit(1 if _failed else 0)
