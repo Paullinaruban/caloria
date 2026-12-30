@@ -472,6 +472,10 @@ def _marketing_cap_for(user_id: int) -> int:
       • otherwise            → the configured cap
     Opening anything resets them to the normal cap."""
     base = config.PUSH_MAX_MARKETING_PER_DAY
+    # Allowlisted test accounts keep the BASE cap and are never adaptively throttled —
+    # otherwise a staged rollout's own (unopened) test sends would collapse the cap to 0.
+    if user_id in config.PUSH_TEST_USER_IDS:
+        return base
     marks = ",".join("?" * len(pushprefs.MARKETING_CATEGORIES))
     with db.cursor() as c:
         row = c.execute(

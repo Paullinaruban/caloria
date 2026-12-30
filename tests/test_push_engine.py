@@ -705,5 +705,21 @@ _hyd = [r for r in rep2["triggers"] if r["category"] == "Hydration"]
 ok(_hyd and all(r["status"] == "skipped" and "turned off" in r["reason"] for r in _hyd),
    "92 a disabled category reports an explicit 'turned off' skip reason")
 
+# ---------------------------------------------------------------------------
+# Allowlisted test accounts are NOT adaptively throttled (staged-rollout safety).
+# ---------------------------------------------------------------------------
+ucap = mk_user("capexempt@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=5)
+with db.cursor() as c:  # 12 unopened marketing sends → would normally throttle to 0
+    for i in range(12):
+        c.execute("INSERT INTO push_history (user_id, category, trigger_key, dedup_key, "
+                  "title, body, status, created_at) VALUES (?,?,?,?,?,?, 'sent', datetime('now'))",
+                  (ucap, "daily_motivation", "daily_motivation", f"capx{i}", "t", "b"))
+config.PUSH_TEST_USER_IDS = set()
+ok(pushengine._marketing_cap_for(ucap) == 0, "93 non-test user with many unopened marketing is throttled to 0")
+config.PUSH_TEST_USER_IDS = {ucap}
+ok(pushengine._marketing_cap_for(ucap) == config.PUSH_MAX_MARKETING_PER_DAY,
+   "94 allowlisted test user keeps the base marketing cap (never throttled to 0)")
+config.PUSH_TEST_USER_IDS = set()
+
 print(f"\n{_passed} passed, {_failed} failed")
 sys.exit(1 if _failed else 0)
