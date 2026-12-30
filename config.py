@@ -821,6 +821,13 @@ PUSH_TEST_USER_IDS = {
 # Scheduler cadence + hard per-tick ceiling (APNs reputation / safety guard).
 PUSH_TICK_SECONDS   = int(os.environ.get("PUSH_TICK_SECONDS", "900"))   # evaluate every 15 min
 PUSH_MAX_PER_TICK   = int(os.environ.get("PUSH_MAX_PER_TICK", "200"))   # notifications sent per tick
+# GLOBAL anti-spam limits per user, across ALL categories (not just marketing):
+#   • at most PUSH_MAX_PER_DAY notifications in a rolling 24h, and
+#   • at least PUSH_MIN_GAP_MINUTES between any two notifications.
+# Essential, time-critical notices (trial ending) are exempt. Manual test/debug sends
+# do NOT count toward these limits. This is what prevents every-15-minutes spam.
+PUSH_MAX_PER_DAY     = int(os.environ.get("PUSH_MAX_PER_DAY", "4"))
+PUSH_MIN_GAP_MINUTES = int(os.environ.get("PUSH_MIN_GAP_MINUTES", "180"))  # 3h between pushes
 # At most this many MARKETING/motivational pushes per user per local day
 # (daily_motivation + feature_discovery + subscription_retention count as marketing;
 # meal/workout reminders and streak/achievement celebrations do not).

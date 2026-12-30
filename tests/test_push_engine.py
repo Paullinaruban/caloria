@@ -721,5 +721,61 @@ ok(pushengine._marketing_cap_for(ucap) == config.PUSH_MAX_MARKETING_PER_DAY,
    "94 allowlisted test user keeps the base marketing cap (never throttled to 0)")
 config.PUSH_TEST_USER_IDS = set()
 
+# ---------------------------------------------------------------------------
+# GLOBAL anti-spam: daily cap + min-gap + at most one non-essential per tick.
+# ---------------------------------------------------------------------------
+def _force_eligible_sig():
+    s = dict.fromkeys(("meal_today", "checkin_today", "workout_today"), False)
+    s.update({"onboarded": True, "has_workout_plan": True, "premium": True,
+              "account_age_days": 30, "used_scan": False, "used_coach": False,
+              "streak": 0, "reengage_tier": None, "active_today": True,
+              "name": "", "meals_total": 3, "scans_used": 1, "achievements_today": [],
+              "is_trial": False, "trial_days_left": None, "first_meal_today": False,
+              "first_coach_today": False, "dominant_behavior": None})
+    return s
+
+ug = mk_user("global@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+nlm = pushprefs.local_now(pushprefs.get(ug)).replace(hour=11, minute=0)  # several slots open
+due_all = pushengine.evaluate_user(ug, now_local=nlm, sig=_force_eligible_sig(), force_slots=True)
+due_throttled = pushengine._apply_global_throttle(ug, due_all)
+_non_ess = [d for d in due_throttled if not d["trigger"].get("essential")]
+ok(len(due_all) > 1, f"95 multiple categories are eligible at once ({len(due_all)})")
+ok(len(_non_ess) <= 1, f"96 global throttle keeps at most ONE non-essential push per tick ({len(_non_ess)})")
+
+# After a recent real send, the min-gap blocks the next non-essential push.
+with db.cursor() as c:
+    c.execute("INSERT INTO push_history (user_id, category, trigger_key, dedup_key, title, body, "
+              "status, created_at, sent_at) VALUES (?,?,?,?,?,?, 'sent', datetime('now'), datetime('now'))",
+              (ug, "meal_tracking", "meal_midday", "meal_midday:today", "t", "b"))
+due_gap = pushengine._apply_global_throttle(ug, pushengine.evaluate_user(
+    ug, now_local=nlm, sig=_force_eligible_sig(), force_slots=True))
+ok(not any(not d["trigger"].get("essential") for d in due_gap),
+   "97 a recent send blocks the next non-essential push (min-gap cooldown)")
+
+# Manual test/debug sends do NOT count toward the global daily cap.
+utc = mk_user("globaltest@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+with db.cursor() as c:
+    for i in range(6):
+        c.execute("INSERT INTO push_history (user_id, category, trigger_key, dedup_key, title, body, "
+                  "status, created_at, sent_at) VALUES (?,?,?,?,?,?, 'sent', datetime('now'), datetime('now'))",
+                  (utc, "daily_motivation", "test", f"test:{i}", "t", "b"))
+        c.execute("INSERT INTO push_history (user_id, category, trigger_key, dedup_key, title, body, "
+                  "status, created_at, sent_at) VALUES (?,?,?,?,?,?, 'sent', datetime('now'), datetime('now'))",
+                  (utc, "hydration", "hydration_am", f"dbg:hydration_am:{i}", "t", "b"))
+ok(pushengine._real_sends_last_day(utc) == 0,
+   "98 manual test/debug sends are excluded from the global daily count")
+
+# Title openers VARY across categories (no single repeated opener like 'psst').
+seedbase = nlm.timetuple().tm_yday + ug
+titles = []
+for key in ("meal_midday", "hydration", "workout_reminder", "coach_checkin",
+            "daily_motivation", "streak_milestone", "discover_scan"):
+    label = pushengine._REPORT_CATEGORY.get(key, "")
+    m = pushcopy.pick(key, tone="sassy", seed=seedbase + pushengine._key_seed(key),
+                      ctx={"n": 7, "name": ""}, category=label)
+    titles.append(m["title"])
+ok(len(set(titles)) >= 5, f"99 notification openers vary across categories ({sorted(set(titles))})")
+ok(not all(t == titles[0] for t in titles), "100 openers are not a single repeated phrase")
+
 print(f"\n{_passed} passed, {_failed} failed")
 sys.exit(1 if _failed else 0)

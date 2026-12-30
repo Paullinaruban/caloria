@@ -493,6 +493,50 @@ def _marketing_cap_for(user_id: int) -> int:
     return base
 
 
+# --- GLOBAL anti-spam throttle (all categories) ----------------------------------
+# Counts only REAL scheduled sends — manual test ('test:%') and debug ('dbg:%') sends
+# are excluded, so they neither consume the budget nor let real sends bypass it.
+_NOT_TEST = "dedup_key NOT LIKE 'test:%' AND dedup_key NOT LIKE 'dbg:%'"
+
+
+def _real_sends_last_day(user_id: int) -> int:
+    with db.cursor() as c:
+        row = c.execute(
+            f"SELECT COUNT(*) n FROM push_history WHERE user_id=? AND status='sent' "
+            f"AND {_NOT_TEST} AND created_at >= datetime('now','-1 day')", (user_id,)).fetchone()
+    return int(row["n"] or 0) if row else 0
+
+
+def _minutes_since_last_real_send(user_id: int):
+    """Minutes since the user's most recent REAL scheduled push, or None if never."""
+    with db.cursor() as c:
+        row = c.execute(
+            f"SELECT (julianday('now') - julianday(MAX(COALESCE(sent_at, created_at)))) * 1440.0 m "
+            f"FROM push_history WHERE user_id=? AND status='sent' AND {_NOT_TEST}",
+            (user_id,)).fetchone()
+    return float(row["m"]) if row and row["m"] is not None else None
+
+
+def _apply_global_throttle(user_id: int, due: list[dict]) -> list[dict]:
+    """Enforce the global per-user limits across ALL categories: at most one
+    non-essential notification per tick, honoring the daily cap and the minimum gap
+    between sends. `due` is already priority-ordered, so the most relevant survives.
+    Essential (time-critical) notices are exempt and always kept."""
+    essential = [d for d in due if d["trigger"].get("essential")]
+    rest = [d for d in due if not d["trigger"].get("essential")]
+    sent_today = _real_sends_last_day(user_id)
+    mins = _minutes_since_last_real_send(user_id)
+    gap_ok = (mins is None) or (mins >= config.PUSH_MIN_GAP_MINUTES)
+    allowed = 1 if (sent_today < config.PUSH_MAX_PER_DAY and gap_ok) else 0
+    return essential + rest[:allowed]
+
+
+def _key_seed(copy_key: str) -> int:
+    """A stable per-message offset so different categories (and days) don't all land on
+    the same title/body variant — fixes 'every notification opens the same way'."""
+    return sum(ord(ch) for ch in (copy_key or "")) * 7
+
+
 def mark_opened(user_id: int, dedup_key: str) -> bool:
     """Record a notification tap (open tracking + adaptive frequency). Idempotent."""
     if not user_id or not dedup_key:
@@ -639,7 +683,11 @@ def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = 
         # (supportive, never sarcastic). Everyone else follows the automatic rotation.
         forced_sweet = inactive or trig.get("essential") or copy_key == "reengage_14d"
         msg_tone = "sweet" if forced_sweet else rot_tone
-        msg = pushcopy.pick(copy_key, tone=msg_tone, seed=seed, ctx=ctx)
+        # Per-message seed varies by trigger + day so openers/variants differ across
+        # categories; category label selects a relevant opener for sassy/roast.
+        label = _REPORT_CATEGORY.get(trig["key"], cat)
+        msg = pushcopy.pick(copy_key, tone=msg_tone, seed=seed + _key_seed(copy_key),
+                            ctx=ctx, category=label)
         if not msg:
             continue
         due.append({"trigger": trig, "dedup_key": dedup_key, "msg": msg,
@@ -748,12 +796,24 @@ def evaluate_explain(user_id: int, now_local: datetime.datetime | None = None) -
                         mkt_pending += 1
         rows.append({"category": label, "trigger": key, "status": status, "reason": reason})
     eligible = [r for r in rows if r["status"] == "eligible"]
+    sent_today = _real_sends_last_day(user_id)
+    mins = _minutes_since_last_real_send(user_id)
+    gap_ok = (mins is None) or (mins >= config.PUSH_MIN_GAP_MINUTES)
+    more_allowed_now = (sent_today < config.PUSH_MAX_PER_DAY) and gap_ok
     return {
         "user_id": user_id, "now_local": now_local.strftime("%Y-%m-%d %H:%M %Z"),
         "master": master, "in_quiet_hours": quiet, "rotation_tone_now": rot,
         "inactive_tier": sig.get("reengage_tier"), "marketing_used_today": mkt_used,
         "marketing_cap": mkt_cap, "eligible_count": len(eligible),
         "eligible": [r["category"] + "/" + r["trigger"] for r in eligible],
+        # GLOBAL anti-spam state: even when several are 'eligible', at most ONE
+        # non-essential actually sends per tick, ≤ PUSH_MAX_PER_DAY/day, ≥ gap apart.
+        "global_limits": {
+            "sent_today": sent_today, "daily_cap": config.PUSH_MAX_PER_DAY,
+            "min_gap_minutes": config.PUSH_MIN_GAP_MINUTES,
+            "minutes_since_last_send": (round(mins) if mins is not None else None),
+            "another_push_allowed_right_now": more_allowed_now,
+        },
         "triggers": rows,
     }
 
@@ -787,13 +847,18 @@ def process_all(max_total: int | None = None) -> dict:
             if not row or not _get(row, "active", 1):
                 summary["skipped_users"] += 1
                 continue
-            due = evaluate_user(uid, row=row)
-            # Staged rollout: when a test-user allowlist is set, log a per-category
-            # breakdown so execution is auditable in production (test accounts only).
+            eligible = evaluate_user(uid, row=row)
+            # GLOBAL anti-spam: across ALL categories, at most one non-essential push per
+            # tick, honoring the daily cap + minimum gap (essential exempt). This is what
+            # prevents the every-15-minutes behavior when several categories are eligible.
+            due = _apply_global_throttle(uid, eligible)
+            # Staged rollout: when a test-user allowlist is set, log the per-category
+            # breakdown (eligible vs actually queued) so execution is auditable.
             if config.PUSH_TEST_USER_IDS:
-                due_cats = sorted({_REPORT_CATEGORY.get(d["trigger"]["key"], d["category"]) for d in due})
-                print(f"[caloria][push] eval user={uid} due={len(due)} "
-                      f"categories={due_cats or '[]'}")
+                elig_cats = sorted({_REPORT_CATEGORY.get(d["trigger"]["key"], d["category"]) for d in eligible})
+                queued_cats = sorted({_REPORT_CATEGORY.get(d["trigger"]["key"], d["category"]) for d in due})
+                print(f"[caloria][push] eval user={uid} eligible={len(eligible)}{elig_cats or '[]'} "
+                      f"-> queued_after_throttle={queued_cats or '[]'}")
             n = send_due(uid, due, max_per_user=min(3, budget))
             summary["sent"] += n
             budget -= n
@@ -1135,7 +1200,7 @@ def debug_simulate(user_id: int, days: int, respect_quiet: bool = True) -> dict:
     if not respect_quiet and in_quiet:  # neutralize the quiet gate for this evaluation only
         eval_prefs = {**prefs, "quiet_start": 0, "quiet_end": 0}
     # DEBUG: ignore the marketing cap + dedup so the tester actually SEES every due
-    # notification (production process_all/send_due keeps both — real users are capped).
+    # notification (production process_all keeps the cap, dedup and global throttle).
     due = evaluate_user(user_id, now_local=now_local, prefs=eval_prefs, sig=sig,
                         ignore_cap=True, ignore_dedup=True)
     chosen = [{"trigger": x["trigger"]["key"], "category": x["category"], "priority": x["priority"],

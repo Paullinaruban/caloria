@@ -720,11 +720,53 @@ for _pool, _extra in ((_SWEET, _SWEET_EXTRA), (_SASSY, _SASSY_EXTRA), (_ROAST, _
         _pool.setdefault(_k, []).extend(_v)
 
 
-# Short title tags paired with the sassy/roast one-liner bodies (rotated by seed).
+# Generic fallback title openers (used only when a category has no specific set below).
+# Deliberately varied so notifications don't all open the same way.
 _TITLE_TAGS = {
-    "sweet": ["Caloria 💗", "Hi gorgeous ✨", "Soft reminder 🌸"],
-    "sassy": ["hey bestie 👀", "um, hi 🙃", "caloria 💅", "psst 👀"],
-    "roast": ["be so fr 💀", "not you… 👁️", "respectfully 😌"],
+    "sweet": ["Caloria 💗", "Hi gorgeous ✨", "Soft reminder 🌸", "Hey, you 💫",
+              "A little note 🤍", "Gentle nudge 🌿"],
+    "sassy": ["hey bestie 👀", "okay but 🙃", "real quick 💅", "heads up 💗",
+              "so… 🌸", "tiny thing ✨", "bestie 💌", "quick one 👀"],
+    "roast": ["be so fr 💀", "not you… 👁️", "respectfully 😌", "okay but 👀",
+              "listen 💅", "gently 🌚"],
+}
+
+# CATEGORY-AWARE title openers (per tone → user-facing category label). These make the
+# opener relevant to the notification instead of a generic tag, and rotate per message.
+_CAT_TITLES = {
+    "sweet": {
+        "Meal": ["Meal check-in 🍓", "Your food diary 🥗", "A little log 💗", "Mealtime 🍽️"],
+        "Hydration": ["Water break 💧", "Hydration check 🫧", "A little sip 💦", "Stay hydrated 🌊"],
+        "Workout": ["Movement time 💪", "A little win 🌟", "Your plan's ready 🏋️‍♀️", "Move gently 🧘‍♀️"],
+        "AI Coach": ["Your Coach 💬", "A note from your coach 💌", "Coach check-in 💗", "Here for you 🤍"],
+        "Daily Motivation": ["Good morning 💗", "Soft start 🌸", "A little love 💫", "Here for you 🌿"],
+        "Streaks": ["Look at you 🌟", "So proud 💗", "Milestone 🎀", "Keep glowing ✨"],
+        "Feature Discovery": ["Did you know? 💡", "A little tip 🌸", "Have you tried? ✨", "New for you 🌿"],
+        "Subscription": ["A quick note 💗", "Heads-up 🌸", "Your membership 💎", "Just so you know 💫"],
+        "Re-engagement": ["We're here 💗", "Welcome back 🌸", "Still here for you 🤍", "Come glow 🌱"],
+    },
+    "sassy": {
+        "Meal": ["food check 🍓", "log it, bestie 📸", "plate check 👀", "meal memo 🍽️"],
+        "Hydration": ["water check 💧", "hydrate bestie 🫧", "sip sign 💦", "agua time 🚰"],
+        "Workout": ["move a little 💪", "body check 🏋️‍♀️", "tiny win? 🌟", "let's move 🤸‍♀️"],
+        "AI Coach": ["coach corner 💬", "your coach 💭", "quick chat? 💌", "bestie check 💗"],
+        "Daily Motivation": ["morning, you ☀️", "soft start 🌸", "vibe check ✨", "hey, icon 💅"],
+        "Streaks": ["streak alert 🔥", "look at you 👑", "consistency! ✨", "on a roll 🎀"],
+        "Feature Discovery": ["did you know? 💡", "new to you ✨", "try this 🌿", "hidden gem 💎"],
+        "Subscription": ["heads-up 💗", "quick note ✨", "premium memo 💎", "fyi, bestie 🌸"],
+        "Re-engagement": ["miss you 💭", "hey stranger 👀", "long time 🌸", "come back? 💗"],
+    },
+    "roast": {
+        "Meal": ["log check 👀", "the diary waits 📸", "food? hello? 🍽️", "plate patrol 😌"],
+        "Hydration": ["water patrol 💧", "thirsty? 👁️", "sip check 💦", "bestie, water 🚰"],
+        "Workout": ["move check 💪", "the couch again? 😌", "sneaker alert 👟", "0 steps? 👀"],
+        "AI Coach": ["your coach, waiting 💬", "unread, bestie 👁️", "coach memo 😌", "she's free 💌"],
+        "Daily Motivation": ["be so fr 💀", "the vision… 👁️", "respectfully 😌", "day one again? 💫"],
+        "Streaks": ["character arc 👑", "who's she 🔥", "plot twist ✨", "stunned, honestly 😌"],
+        "Feature Discovery": ["the lobby again? 👀", "explore, maybe? 😌", "there's more 👁️", "tap around 🌿"],
+        "Subscription": ["premium, ignored 💎", "fyi 😌", "heads-up 👀", "just facts 💗"],
+        "Re-engagement": ["alive? good 👀", "hey ghost 👻", "reunion? 🎀", "we noticed 😌"],
+    },
 }
 
 # Registry + per-tone fallback order (every category always resolves to real copy).
@@ -766,14 +808,23 @@ def variations(trigger_key: str, tone: str = DEFAULT_TONE) -> list[dict]:
 
 
 def pick(trigger_key: str, tone: str = DEFAULT_TONE, seed: int = 0,
-         ctx: dict | None = None) -> dict | None:
+         ctx: dict | None = None, category: str | None = None) -> dict | None:
     """Return one rotated {title, body} variant for the trigger IN THE GIVEN TONE,
-    formatted with ctx. Falls back across tones so copy is never missing; None only if
-    no tone has the key at all."""
+    formatted with ctx. `category` (a user-facing label) selects a relevant opener for
+    sassy/roast one-liners. The title rotates INDEPENDENTLY of the body so consecutive
+    notifications don't all open the same way. Falls back across tones so copy is never
+    missing; None only if no tone has the key at all."""
     opts, src = _entries(trigger_key, tone)
     if not opts:
         return None
-    v = _as_dict(opts[seed % len(opts)], src, seed)
+    entry = opts[seed % len(opts)]
+    if isinstance(entry, dict):          # sweet: crafted {title, body}
+        v = dict(entry)
+    else:                                 # sassy/roast: body string + rotated opener
+        titles = (_CAT_TITLES.get(src, {}).get(category) if category else None) \
+            or _TITLE_TAGS.get(src, _TITLE_TAGS["sassy"])
+        t_idx = (seed * 31 + 7) % len(titles)   # decoupled from the body index
+        v = {"title": titles[t_idx], "body": entry}
     ctx = ctx or {}
     for k in ("title", "body"):
         try:
