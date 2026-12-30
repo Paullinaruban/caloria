@@ -541,19 +541,20 @@ ok(te is not None and not te["marketing"],
 sweet_h = {v["body"] for v in pushcopy.variations("hydration", "sweet")}
 sassy_h = {v["body"] for v in pushcopy.variations("hydration", "sassy")}
 roast_h = {v["body"] for v in pushcopy.variations("hydration", "roast")}
-ok("Friendly reminder that water exists. 💧" in sassy_h, "72 sassy hydration uses the approved copy")
+ok("Water break, gorgeous? 💧" in sassy_h, "72 sassy hydration uses the warm copy")
 ok(sassy_h and sweet_h and sassy_h.isdisjoint(sweet_h), "73 sassy copy is distinct from sweet")
-ok("Dehydrated and thriving? Pick one." in roast_h, "74 roast pool retained with approved copy")
+ok("Water: still undefeated. Go get some, bestie. 💧" in roast_h, "74 roast pool retained (warm/cheeky)")
 
+# Signature warm lines are present in the right categories (replaces earlier harsh copy).
 _must_have = [
-    ("reengage_7d", "You opened TikTok 47 times. Caloria is feeling ignored."),
-    ("workout_reminder", "The gym isn't a situationship. You actually have to show up."),
-    ("coach_checkin", "Your AI bestie has entered the chat."),
-    ("streak_milestone", "A streak? In this economy? Iconic."),
-    ("trial_ending", "Your free trial is almost over. Just a little heads-up. 💗"),
+    ("daily_motivation", "Little steps still count — keep going, you."),
+    ("workout_reminder", "Your next little win starts with movement. ✨"),
+    ("coach_checkin", "Let's talk goals whenever you're ready. 💬"),
+    ("streak_milestone", "Look at your progress 🔥 {n} days!"),
+    ("reengage_7d", "Your journey is still here, exactly where you left it. 🌱"),
 ]
 ok(all(body in {v["body"] for v in pushcopy.variations(k, "sassy")} for k, body in _must_have),
-   "75 approved exact messages present verbatim in the library")
+   "75 warm signature messages present in the right categories")
 
 # ---------------------------------------------------------------------------
 # AUTOMATIC TONE ROTATION (no user-facing tone choice).
@@ -675,16 +676,18 @@ for _tone in ("sweet", "sassy", "roast"):
             _dups.append(f"{_tone}/{_k}")
 ok(not _dups, f"88 no duplicate messages within a tone+category ({_dups})")
 
-# Roast never shames body/weight/food-amount/appearance (keyword guard).
+# No tone shames body/weight/food/appearance, or guilt-trips (keyword guard, all tones).
 _banned = ("fat", "lazy", "ugly", "disgusting", "gross", "worthless", "overweight",
-           "skinny", "calories you ate", "too much food")
+           "skinny", "calories you ate", "too much food", "ignored. rude", "ghost your",
+           "math isn't mathing", "bold strategy", "bedroom to fridge")
 _bad = []
-for _k, _opts in pushcopy._VARIANTS["roast"].items():
-    for _o in _opts:
-        _t = (_o if isinstance(_o, str) else _o.get("body", "")).lower()
-        if any(b in _t for b in _banned):
-            _bad.append((_k, _t))
-ok(not _bad, f"89 roast copy never shames body/food/appearance ({_bad})")
+for _tone in ("sweet", "sassy", "roast"):
+    for _k, _opts in pushcopy._VARIANTS[_tone].items():
+        for _o in _opts:
+            _t = (_o if isinstance(_o, str) else _o.get("body", "")).lower()
+            if any(b in _t for b in _banned):
+                _bad.append((_tone, _k, _t))
+ok(not _bad, f"89 no tone shames body/food/appearance or guilt-trips ({_bad})")
 
 # ---------------------------------------------------------------------------
 # evaluate_explain — read-only per-category eligibility report (staged-rollout aid).
