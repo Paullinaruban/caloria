@@ -827,6 +827,9 @@ PUSH_MAX_PER_TICK   = int(os.environ.get("PUSH_MAX_PER_TICK", "200"))   # notifi
 PUSH_MAX_MARKETING_PER_DAY = int(os.environ.get("PUSH_MAX_MARKETING_PER_DAY", "2"))
 # Default IANA timezone when a user hasn't reported one (used for local scheduling).
 PUSH_DEFAULT_TZ = os.environ.get("PUSH_DEFAULT_TZ", "America/New_York").strip() or "America/New_York"
+# Default notification tone (copy personality) for new users: sweet | sassy | roast.
+# Sassy & Funny is the product default.
+PUSH_DEFAULT_TONE = (os.environ.get("PUSH_DEFAULT_TONE", "sassy").strip().lower() or "sassy")
 # Default quiet-hours window (local hours, [start, end) wrapping midnight). A user's
 # stored push_prefs override these.
 PUSH_QUIET_START = int(os.environ.get("PUSH_QUIET_START", "21"))

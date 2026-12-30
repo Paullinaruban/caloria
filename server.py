@@ -1292,9 +1292,11 @@ class Handler(BaseHTTPRequestHandler):
         if not u:
             return self._send(401, {"error": "login required"})
         changes = {k: v for k, v in (data or {}).items()
-                   if k in ("master", *pushprefs.CATEGORIES, "quiet_start", "quiet_end", "timezone")}
+                   if k in ("master", *pushprefs.CATEGORIES, "quiet_start", "quiet_end",
+                            "timezone", "tone")}
         prefs = pushprefs.set_prefs(u["id"], changes) if changes else pushprefs.get(u["id"])
-        self._send(200, {"ok": True, "prefs": prefs, "categories": list(pushprefs.CATEGORIES)})
+        self._send(200, {"ok": True, "prefs": prefs, "categories": list(pushprefs.CATEGORIES),
+                         "tones": list(pushprefs.VALID_TONES)})
 
     def _app_push_test(self, data):
         """Send ONE sample notification to the CALLER'S OWN devices for on-device
@@ -1361,17 +1363,20 @@ class Handler(BaseHTTPRequestHandler):
         import pushengine
         action = str((data or {}).get("action", "")).strip().lower()
         respect_quiet = bool((data or {}).get("respect_quiet", False))
+        tone = str((data or {}).get("tone", "")).strip().lower() or None
         if action == "list":
             return self._send(200, {"ok": True, "triggers": pushengine.debug_scenarios(),
-                                    "copy_keys": pushengine.debug_copy_keys()})
+                                    "copy_keys": pushengine.debug_copy_keys(),
+                                    "tones": list(pushprefs.VALID_TONES)})
         if action == "reset":
             return self._send(200, {"ok": True, **pushengine.debug_reset(u["id"])})
         if action == "fire":
             # `copy` fires an exact message by copy key; `trigger` runs the real
-            # trigger->copy->link mapping. One of the two is provided.
+            # trigger->copy->link mapping. One of the two is provided. Optional `tone`
+            # previews a specific personality (sweet|sassy|roast).
             copy_key = str((data or {}).get("copy", "")).strip()
             if copy_key:
-                return self._send(200, {"ok": True, **pushengine.debug_fire_copy(u["id"], copy_key)})
+                return self._send(200, {"ok": True, **pushengine.debug_fire_copy(u["id"], copy_key, tone=tone)})
             trig = str((data or {}).get("trigger", "")).strip()
             days = (data or {}).get("days")
             return self._send(200, {"ok": True,

@@ -245,6 +245,7 @@ def init_db() -> None:
                 quiet_start           INTEGER NOT NULL DEFAULT 21,  -- local hour quiet begins
                 quiet_end             INTEGER NOT NULL DEFAULT 8,   -- local hour quiet ends
                 timezone              TEXT,                         -- IANA, e.g. America/New_York
+                tone                  TEXT NOT NULL DEFAULT 'sassy',-- copy personality: sweet|sassy|roast
                 updated_at            TEXT DEFAULT CURRENT_TIMESTAMP
             )"""
         )
@@ -280,6 +281,9 @@ def init_db() -> None:
         # rest), so upgrading users keep every category enabled until they opt out.
         _add_column(c, "push_prefs", "hydration", "INTEGER NOT NULL DEFAULT 1")
         _add_column(c, "push_prefs", "coach_checkin", "INTEGER NOT NULL DEFAULT 1")
+        # Selectable notification tone (copy personality): sweet | sassy | roast.
+        # Default 'sassy' (product default for new users).
+        _add_column(c, "push_prefs", "tone", "TEXT NOT NULL DEFAULT 'sassy'")
         # Retention-email log — dedupes sends (one per user/type/period).
         c.execute(
             """CREATE TABLE IF NOT EXISTS email_log (

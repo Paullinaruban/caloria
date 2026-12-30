@@ -151,6 +151,7 @@ with db.cursor() as c:
     for i in range(3):  # today, -1, -2  → streak 3
         d = (datetime.date.today() - datetime.timedelta(days=i)).isoformat()
         c.execute("INSERT INTO daily_rituals (user_id, date, energy) VALUES (?,?,?)", (u, d, "Good"))
+pushprefs.set_prefs(u, {"tone": "sweet"})  # {n} substitution is a Sweet-tone copy feature
 pr = pushprefs.get(u)
 due = pushengine.evaluate_user(u, now_local=pushprefs.local_now(pr).replace(hour=14))
 ok(any(d["trigger"]["key"] == "streak_milestone" and "3" in (d["msg"]["title"] + d["msg"]["body"])
@@ -463,8 +464,9 @@ ok(not any(d["category"] == "coach_checkin" for d in _due_at(uc, 19, 0)),
 uml = mk_inactive("leak@t.co", 9)          # dominant behavior = meal (has a past meal)
 add_meal(uml, (datetime.date.today() - datetime.timedelta(days=9)).isoformat())
 it = reengage_item(uml)
-ok(it and it["category"] == "meal_tracking" and it["msg"]["title"] in
-   {v["title"] for v in pushcopy.variations("reengage_meal")},
+# default tone is sassy; verify it's the meal-reengage copy by BODY (tone-stable)
+ok(it and it["category"] == "meal_tracking" and it["msg"]["body"] in
+   {v["body"] for v in pushcopy.variations("reengage_meal", "sassy")},
    "62 meal-dominant re-engagement is a Meal Reminder by default")
 pushprefs.set_prefs(uml, {"meal_tracking": 0})   # user opted out of meal reminders
 it2 = reengage_item(uml)
@@ -528,6 +530,64 @@ due = _due_at(ut, 10, 0)
 te = next((d for d in due if d["trigger"]["key"] == "trial_ending"), None)
 ok(te is not None and not te["marketing"],
    "71 essential trial_ending is kept separate from the marketing cap")
+
+# ---------------------------------------------------------------------------
+# TONE SYSTEM — Sweet / Sassy (default) / Roast.
+# ---------------------------------------------------------------------------
+# Default tone is sassy; a new prefs row reports it.
+utone = mk_user("tone@t.co", created_at=OLD, profile_json='{"a":1}', scans_used=1)
+ok(pushprefs.get(utone)["tone"] == "sassy", "72 default tone is sassy for new users")
+
+# Each tone yields its own copy for the same key; sassy/roast are distinct from sweet.
+sweet_h = {v["body"] for v in pushcopy.variations("hydration", "sweet")}
+sassy_h = {v["body"] for v in pushcopy.variations("hydration", "sassy")}
+roast_h = {v["body"] for v in pushcopy.variations("hydration", "roast")}
+ok("Friendly reminder that water exists. 💧" in sassy_h, "73 sassy hydration uses the approved copy")
+ok(sassy_h and sweet_h and sassy_h.isdisjoint(sweet_h), "74 sassy copy is distinct from sweet")
+ok("Dehydrated and thriving? Pick one." in roast_h, "75 roast hydration uses the approved roast copy")
+
+# Every approved EXACT message is present in the library (spot-check across categories).
+_must_have = [
+    ("reengage_7d", "You opened TikTok 47 times. Caloria is feeling ignored."),
+    ("workout_reminder", "The gym isn't a situationship. You actually have to show up."),
+    ("coach_checkin", "Your AI bestie has entered the chat."),
+    ("streak_milestone", "A streak? In this economy? Iconic."),
+    ("discover_scan", "Have you two met? You and this feature might get along."),
+    ("trial_ending", "Your free trial is almost over. Just a little heads-up. 💗"),
+    ("daily_motivation", "Main character energy starts with showing up."),
+]
+_present = all(body in {v["body"] for v in pushcopy.variations(k, "sassy")} for k, body in _must_have)
+ok(_present, "76 approved exact messages are present verbatim in the sassy library")
+
+# The 14-day tier is ALWAYS sweet, even when the user picked roast.
+pushprefs.set_prefs(utone, {"tone": "roast"})
+pr = pushprefs.get(utone)
+sig14 = dict(pushengine.signals(utone)); sig14.update(
+    {"days_inactive": 20, "reengage_tier": "14d", "reengage_episode": "e14",
+     "active_today": False, "dominant_behavior": None})
+nl = pushprefs.local_now(pr).replace(hour=14, minute=0)
+due = pushengine.evaluate_user(utone, now_local=nl, sig=sig14)
+rr = next((d for d in due if d["trigger"]["key"] == "reengage"), None)
+_sweet14 = {v["body"] for v in pushcopy.variations("reengage_14d", "sweet")}
+ok(rr and rr["msg"]["body"] in _sweet14,
+   "77 14-day re-engagement is always Sweet, even in Roast tone")
+
+# Tone drives the delivered copy through the real engine (roast workout line).
+pushprefs.set_prefs(utone, {"tone": "roast"})
+sigw = dict(pushengine.signals(utone)); sigw.update({"has_workout_plan": True, "workout_today": False})
+nl = pushprefs.local_now(pushprefs.get(utone)).replace(hour=17, minute=45)
+duew = pushengine.evaluate_user(utone, now_local=nl, sig=sigw, force_slots=True)
+wr = next((d for d in duew if d["trigger"]["key"] == "workout_reminder"), None)
+ok(wr and wr["msg"]["body"] in {v["body"] for v in pushcopy.variations("workout_reminder", "roast")},
+   "78 selected tone (roast) drives the delivered workout copy")
+
+# Tone persists across a get() (simulates app reopen reading stored prefs).
+pushprefs.set_prefs(utone, {"tone": "sweet"})
+ok(pushprefs.get(utone)["tone"] == "sweet", "79 selected tone persists in stored prefs")
+
+# An invalid tone is ignored (kept safe), not stored.
+pushprefs.set_prefs(utone, {"tone": "chaos"})
+ok(pushprefs.get(utone)["tone"] == "sweet", "80 invalid tone is rejected, previous kept")
 
 print(f"\n{_passed} passed, {_failed} failed")
 sys.exit(1 if _failed else 0)

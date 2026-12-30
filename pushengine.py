@@ -547,6 +547,7 @@ def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = 
     if pushprefs.in_quiet_hours(prefs, now_local):
         return []
     sig = sig if sig is not None else signals(user_id, row)
+    tone = prefs.get("tone") or config.PUSH_DEFAULT_TONE   # copy personality
     marketing_used = _marketing_sent_last_day(user_id)
     marketing_cap = _marketing_cap_for(user_id)   # ADAPTIVE (ignorers get fewer)
     seed = (now_local.timetuple().tm_yday + user_id)
@@ -582,7 +583,9 @@ def evaluate_user(user_id: int, row=None, now_local: datetime.datetime | None = 
             continue
         ctx = trig.get("ctx", lambda s: {})(sig)
         ctx.setdefault("name", sig.get("name", ""))
-        msg = pushcopy.pick(copy_key, seed=seed, ctx=ctx)
+        # The 14-day re-engagement message is ALWAYS warm/neutral — never sassy/roast.
+        msg_tone = "sweet" if copy_key == "reengage_14d" else tone
+        msg = pushcopy.pick(copy_key, tone=msg_tone, seed=seed, ctx=ctx)
         if not msg:
             continue
         due.append({"trigger": trig, "dedup_key": dedup_key, "msg": msg,
@@ -674,7 +677,8 @@ def send_test(user_id: int, category: str | None = None) -> dict:
             "workout_reminders": "workout", "coach_checkin": "coach",
             "streaks_achievements": "journey", "feature_discovery": "scan",
             "subscription_retention": "coach"}[cat]
-    msg = pushcopy.pick(sample_copy, seed=datetime.datetime.now().microsecond,
+    tone = pushprefs.get(user_id).get("tone") or config.PUSH_DEFAULT_TONE
+    msg = pushcopy.pick(sample_copy, tone=tone, seed=datetime.datetime.now().microsecond,
                         ctx={"n": 7, "name": ""})
     tokens = _tokens_for_user_env(user_id)
     dedup = f"test:{cat}:{datetime.datetime.utcnow().isoformat()}"
@@ -841,11 +845,15 @@ def _debug_dispatch(user_id: int, trig: dict, msg: dict, link) -> dict:
             "configured": res.get("configured"), "dedup_key": dedup}
 
 
-def _send_one(user_id: int, trig: dict, copy_key: str, link, ctx: dict, seed: int) -> dict:
+def _send_one(user_id: int, trig: dict, copy_key: str, link, ctx: dict, seed: int,
+              tone: str | None = None) -> dict:
     """Build + send one message to the caller's own tokens; log to push_history."""
     ctx = dict(ctx or {})
     ctx.setdefault("name", "")
-    msg = pushcopy.pick(copy_key, seed=seed, ctx=ctx)
+    tone = tone or pushprefs.get(user_id).get("tone") or config.PUSH_DEFAULT_TONE
+    if copy_key == "reengage_14d":
+        tone = "sweet"   # 14-day tier is always warm/neutral
+    msg = pushcopy.pick(copy_key, tone=tone, seed=seed, ctx=ctx)
     if not msg:
         return {"error": f"no copy for '{copy_key}'", "delivered": 0, "attempted": 0}
     return _debug_dispatch(user_id, trig, msg, link)
@@ -897,17 +905,22 @@ def debug_copy_keys() -> list:
     return [k for k in _COPY_META if pushcopy.variations(k)]
 
 
-def debug_fire_copy(user_id: int, copy_key: str) -> dict:
-    """Send ONE exact copy message to the caller's own device (preview any of the ~30
-    distinct notifications individually), with its correct deep link. Never mutates
+def debug_fire_copy(user_id: int, copy_key: str, tone: str | None = None) -> dict:
+    """Send ONE exact copy message to the caller's own device in a given TONE (preview
+    any notification/tone individually), with its correct deep link. Never mutates
     data; stacks on the lock screen (unique collapse id)."""
     link, category = _COPY_META.get(copy_key, ("home", "daily_motivation"))
-    msg = pushcopy.pick(copy_key, seed=datetime.datetime.now().microsecond, ctx={"n": 7, "name": ""})
+    tone = tone or pushprefs.get(user_id).get("tone") or config.PUSH_DEFAULT_TONE
+    if copy_key == "reengage_14d":
+        tone = "sweet"   # 14-day tier is always warm/neutral
+    msg = pushcopy.pick(copy_key, tone=tone, seed=datetime.datetime.now().microsecond,
+                        ctx={"n": 7, "name": ""})
     if not msg:
         return {"error": f"unknown copy '{copy_key}'", "available": debug_copy_keys()}
     trig = {"key": copy_key, "category": category}
     res = _debug_dispatch(user_id, trig, msg, link)
-    return {"copy": copy_key, "category": category, "sent": res.get("delivered", 0) > 0, **res}
+    return {"copy": copy_key, "category": category, "tone": tone,
+            "sent": res.get("delivered", 0) > 0, **res}
 
 
 def debug_fire(user_id: int, trigger_key: str, days=None, respect_quiet: bool = False) -> dict:

@@ -10,9 +10,14 @@ Bodies may use {name}, {n}, {next} — missing keys are tolerated.
 """
 from __future__ import annotations
 
-# trigger_key -> list of {title, body} variants. The category + deep link are
-# attached by pushengine.py (TRIGGERS), not here.
-_VARIANTS: dict[str, list[dict]] = {
+# Three selectable TONES. "sweet" is the original crafted copy (warm, feminine).
+# "sassy" (the default for new users) and "roast" are pools of brand-voice one-liners;
+# each is paired at render time with a short title tag (see _TITLE_TAGS). The category
+# + deep link are attached by pushengine.py (TRIGGERS), not here.
+#
+# trigger_key -> list of {title, body} variants (sweet), or list of body strings
+# (sassy/roast, wrapped with a rotating title tag by pick()).
+_SWEET: dict[str, list[dict]] = {
     # ---- Daily Motivation (marketing) -----------------------------------------
     "daily_motivation": [
         {"title": "Good morning, girlie! 💗", "body": "Your wellness era starts today. Let's make it a beautiful one."},
@@ -20,6 +25,7 @@ _VARIANTS: dict[str, list[dict]] = {
         {"title": "Morning, bestie ☀️", "body": "Small steps, big energy. Today is yours."},
         {"title": "A fresh start 🌸", "body": "You don't have to be perfect — just present. Let's do today together."},
         {"title": "Hi gorgeous 💫", "body": "One kind choice at a time. That's how your glow-up is built."},
+        {"title": "Soft reminder 🌸", "body": "You don't have to be perfect — just here. 💗"},
     ],
     # ---- Welcome sequence (feature discovery) ---------------------------------
     "welcome": [
@@ -57,18 +63,21 @@ _VARIANTS: dict[str, list[dict]] = {
         {"title": "Water break? 💗", "body": "A little sip goes a long way. Staying hydrated is self-care too."},
         {"title": "Stay hydrated, bestie 🫧", "body": "Reach for your water bottle — hydration keeps your glow going all day."},
         {"title": "Sip, sip, glow ✨", "body": "A quick water break now keeps your energy up. You've got this."},
+        {"title": "Soft reminder 🌸", "body": "Sip some water, lovely — you deserve to feel good. 💧"},
     ],
     # ---- AI Coach check-ins ---------------------------------------------------
     "coach_checkin": [
         {"title": "Check in with your Coach 💬", "body": "Your AI Wellness Coach has a moment for you. Ask anything, anytime."},
         {"title": "A little coach time? ✨", "body": "Review your personalized recommendations and keep your momentum going."},
         {"title": "Your coach is here 💗", "body": "How's your day going? A quick chat keeps your wellness journey on track."},
+        {"title": "Soft reminder 🌸", "body": "Your coach is here whenever you need a little guidance."},
     ],
     # ---- Workout Reminders ----------------------------------------------------
     "workout_reminder": [
         {"title": "Movement time? 💪", "body": "Your workout is ready whenever you are. Let's move with intention today."},
         {"title": "Hey, strong girl 🏋️‍♀️", "body": "A little movement goes a long way. Your plan's waiting for you."},
         {"title": "Your body loves this 🌷", "body": "Even 15 minutes counts. Future You is already feeling it."},
+        {"title": "Movement time? 💪", "body": "Even a gentle few minutes counts today, promise."},
     ],
     "workout_completed": [
         {"title": "You showed up! 💪✨", "body": "Workout done. That's strength, consistency, and self-love all in one."},
@@ -83,6 +92,7 @@ _VARIANTS: dict[str, list[dict]] = {
     "streak_milestone": [
         {"title": "{n} days strong! 🎉", "body": "You hit a {n}-day milestone. That's real, lasting change — be proud."},
         {"title": "Milestone unlocked 💖", "body": "{n} days of caring for yourself. Future You is beaming."},
+        {"title": "So proud 💗", "body": "Look at you, showing up for yourself. {n} days of it."},
     ],
     "achievement": [
         {"title": "Achievement unlocked 🏆", "body": "You earned a new badge. Your consistency is paying off, bestie."},
@@ -182,17 +192,245 @@ _VARIANTS: dict[str, list[dict]] = {
 }
 
 
-def variations(trigger_key: str) -> list[dict]:
-    return _VARIANTS.get(trigger_key, [])
+# ---------------------------------------------------------------------------
+# SASSY & FUNNY (default for new users) and PLAYFUL ROAST tones. Each value is a
+# list of BODY strings; pick() wraps the chosen one with a rotating short title tag
+# from _TITLE_TAGS. Every message the user approved is included verbatim below.
+# Keys not present in a tone fall back (sassy->sweet, roast->sassy->sweet), so every
+# category always resolves to real copy. The 14-day re-engagement tier is NEVER
+# roast/sassy — pushengine forces tone="sweet" there (warm, no piling on).
+# ---------------------------------------------------------------------------
+_SASSY: dict[str, list[str]] = {
+    # Inactivity / re-engagement tiers (general/wellness one-liners).
+    "reengage_24h": [
+        "Just checking if we're still on our wellness journey.",
+        "Not to interrupt your scrolling, but hi.",
+        "A little wellness check-in never hurt anybody.",
+        "Your future self just sent a friendly reminder.",
+        "Just one more scroll? We've heard that before.",
+        "Your wellness era called. Just checking in.",
+    ],
+    "reengage_3d": [
+        "We had a little wellness plan. Remember her?",
+        "Your routine called. It misses you.",
+        "We're not saying you forgot. But…",
+        "Not you ghosting your own goals.",
+        "The only thing consistent is your inconsistency.",
+        "You said 'new era' 3 days ago. We're still waiting. 💀",
+    ],
+    "reengage_7d": [
+        "You opened TikTok 47 times. Caloria is feeling ignored.",
+        "Your screen time is thriving. Your workout schedule? Not so much.",
+        "TikTok knows more about your day than we do.",
+        "Your screen time report has entered the chat.",
+        "We're not saying you forgot. But we're here.",
+        "Your goals are looking at your screen time like 👁️👄👁️",
+    ],
+    # Behavior-flavored re-engagement.
+    "reengage_workout": [
+        "You and your workout plan need to catch up.",
+        "Your Pilates princess era called. She wants her consistency back.",
+        "Your workout's been left on read.",
+    ],
+    "reengage_meal": [
+        "Your meals aren't going to log themselves. Tragic, I know.",
+        "A quick food log? Riveting content, honestly.",
+    ],
+    "reengage_coach": [
+        "We should probably talk about your goals.",
+        "Your AI bestie is bored. Come chat.",
+    ],
+    "reengage_scan": [
+        "There's more to Caloria than you think.",
+        "A little app exploration never hurt anybody.",
+    ],
+    "daily_motivation": [
+        "Consistency looks good on you. Just saying.",
+        "Plans were made. Let's see what happens.",
+        "Your future self is rooting for you.",
+        "Little things add up. Annoying, but true.",
+        "Main character energy starts with showing up.",
+        "Tiny effort, big main-character energy.",
+        "Showing up is the whole personality trait today.",
+        "Another day, another chance to pretend we're organized.",
+        "Girl, your fitness goals aren't going to chase you. Unfortunately.",
+        "Your future self is side-eyeing you.",
+        "This is your sign. And no, it's not another sign to buy matcha.",
+        "Your daily reminder has entered the chat.",
+    ],
+    "hydration": [
+        "Friendly reminder that water exists. 💧",
+        "Your water bottle is probably feeling neglected.",
+        "A little hydration break? Just a thought.",
+        "This is your sign to take a sip.",
+        "Your body called. It would like some water.",
+        "Not to be dramatic, but maybe drink some water.",
+        "A sip of water would look good on you.",
+        "Water: still undefeated. Go get some. 💧",
+        "Your houseplant drinks more than you.",
+    ],
+    "workout_reminder": [
+        "Your workout plan and you need to reconnect.",
+        "Just checking if today's workout is still happening.",
+        "Your sneakers are ready whenever you are.",
+        "Your Pilates era is waiting for you.",
+        "A little movement? Just a thought.",
+        "Your workout plan sent a follow-up email.",
+        "The gym isn't a situationship. You actually have to show up.",
+        "Movement is free. Rare, I know.",
+    ],
+    "coach_checkin": [
+        "Your AI bestie has entered the chat.",
+        "A little check-in with your favourite coach?",
+        "Your coach has some thoughts. 💭",
+        "We should probably talk about your goals.",
+        "Your wellness bestie is one tap away.",
+        "Your coach has receipts. The good kind.",
+        "Your AI bestie is bored. Come chat.",
+    ],
+    "discover_coach": [
+        "Your AI bestie has entered the chat.",
+        "Your wellness bestie is one tap away.",
+    ],
+    "streak_milestone": [
+        "Look at you being consistent. Who knew? 💗",
+        "A streak? In this economy? Iconic.",
+        "Consistency is becoming your thing.",
+        "Well, someone's keeping their promises.",
+        "Your streak is looking pretty cute.",
+        "A streak? Growth. Unbothered. Moisturized.",
+        "Consistency looks suspiciously good on you.",
+    ],
+    "streak": [
+        "A streak? In this economy? Iconic.",
+        "Your streak is looking pretty cute.",
+        "Consistency is becoming your thing.",
+    ],
+    "achievement": [
+        "Well, someone's keeping their promises.",
+        "Look at you being consistent. Who knew? 💗",
+    ],
+    "discover_scan": [
+        "Have you two met? You and this feature might get along.",
+        "A little app exploration never hurt anybody.",
+        "There's more to Caloria than you think.",
+        "Your next favourite feature might be one tap away.",
+        "There's a feature in here you'll pretend you always knew about.",
+        "New feature, who dis.",
+    ],
+    "discover_plan": [
+        "Your next favourite feature might be one tap away.",
+        "A little app exploration never hurt anybody.",
+    ],
+    "trial_ending": [
+        "Your free trial is almost over. Just a little heads-up. 💗",
+        "Your trial's wrapping up, bestie. No pressure, just facts. 💗",
+    ],
+    "sub_trial": [
+        "Your wellness era has a subscription reminder.",
+        "Your trial's still glowing — go use the good stuff. 💗",
+    ],
+    "sub_inactive": [
+        "Just a reminder that your Caloria access is changing soon.",
+        "Your Caloria access misses you. Just saying.",
+    ],
+    "sub_premium_unused": [
+        "Your wellness era has a subscription reminder.",
+        "You've got premium just sitting there. Use it, bestie. 💅",
+    ],
+    # Meal reminders (not supplied by the user — written fresh in-voice).
+    "meal_breakfast": ["Breakfast exists. Just putting that out there. 🥐"],
+    "meal_midday": [
+        "Lunch happened. Did the app hear about it?",
+        "A quick food log? Riveting content, honestly.",
+    ],
+    "meal_dinner": ["Dinner's done? Prove it. 📸"],
+    "meal_evening": ["Your meals aren't going to log themselves. Tragic, I know."],
+    "meal_log": ["A quick food log? Riveting content, honestly."],
+    "welcome_back": [
+        "Guess who's back in her wellness era?",
+        "Look who's back. We saved your spot. 💗",
+    ],
+}
+
+_ROAST: dict[str, list[str]] = {
+    "reengage_24h": ["Day 1 of pretending yesterday didn't happen."],
+    "reengage_3d": ["Your 'new era' is now a trilogy. Still waiting."],
+    "reengage_7d": [
+        "Your streak died. We held a small funeral.",
+        "Showing up is free. Just saying.",
+    ],
+    "workout_reminder": [
+        "Your sneakers have more rest days than you do workouts.",
+        "The couch misses you, but that's not the point.",
+    ],
+    "daily_motivation": ["Motivation is temporary. So is this notification. Use both."],
+    "hydration": ["Dehydrated and thriving? Pick one."],
+    "coach_checkin": ["Your coach noticed you've been… busy. Allegedly."],
+    "streak_milestone": ["A streak?? Who authorized this character development."],
+    "streak": ["A streak?? Who authorized this character development."],
+    "discover_scan": ["You've used three features. There are more. Shocking."],
+    "meal_breakfast": ["You logged nothing today. Bold strategy."],
+    "meal_midday": ["Three meals, zero logs. Math isn't mathing."],
+    "meal_dinner": ["You logged nothing today. Bold strategy."],
+    "meal_evening": ["Three meals, zero logs. Math isn't mathing."],
+    "meal_log": ["You logged nothing today. Bold strategy."],
+}
+
+# Short title tags paired with the sassy/roast one-liner bodies (rotated by seed).
+_TITLE_TAGS = {
+    "sweet": ["Caloria 💗", "Hi gorgeous ✨", "Soft reminder 🌸"],
+    "sassy": ["hey bestie 👀", "um, hi 🙃", "caloria 💅", "psst 👀"],
+    "roast": ["be so fr 💀", "not you… 👁️", "respectfully 😌"],
+}
+
+# Registry + per-tone fallback order (every category always resolves to real copy).
+_VARIANTS = {"sweet": _SWEET, "sassy": _SASSY, "roast": _ROAST}
+_FALLBACK = {"sweet": ("sweet",),
+             "sassy": ("sassy", "sweet"),
+             "roast": ("roast", "sassy", "sweet")}
+TONES = ("sweet", "sassy", "roast")
+DEFAULT_TONE = "sassy"
 
 
-def pick(trigger_key: str, seed: int = 0, ctx: dict | None = None) -> dict | None:
-    """Return one rotated {title, body} variant for the trigger, formatted with ctx.
-    None if the trigger has no copy."""
-    opts = _VARIANTS.get(trigger_key)
+def _normalize_tone(tone) -> str:
+    return tone if tone in _VARIANTS else DEFAULT_TONE
+
+
+def _entries(trigger_key: str, tone: str):
+    """The raw variant list for (tone, key), following the tone's fallback order.
+    Returns (entries, source_tone) or ([], None)."""
+    for t in _FALLBACK[_normalize_tone(tone)]:
+        opts = _VARIANTS[t].get(trigger_key)
+        if opts:
+            return opts, t
+    return [], None
+
+
+def _as_dict(entry, tone_src: str, seed: int) -> dict:
+    """Normalize a variant (sweet = {title,body}; sassy/roast = body string wrapped
+    with a rotating title tag) to a {title, body} dict."""
+    if isinstance(entry, dict):
+        return dict(entry)
+    tags = _TITLE_TAGS.get(tone_src, _TITLE_TAGS["sassy"])
+    return {"title": tags[seed % len(tags)], "body": entry}
+
+
+def variations(trigger_key: str, tone: str = DEFAULT_TONE) -> list[dict]:
+    """All {title, body} variants for a trigger in a tone (normalized)."""
+    opts, src = _entries(trigger_key, tone)
+    return [_as_dict(e, src, i) for i, e in enumerate(opts)] if src else []
+
+
+def pick(trigger_key: str, tone: str = DEFAULT_TONE, seed: int = 0,
+         ctx: dict | None = None) -> dict | None:
+    """Return one rotated {title, body} variant for the trigger IN THE GIVEN TONE,
+    formatted with ctx. Falls back across tones so copy is never missing; None only if
+    no tone has the key at all."""
+    opts, src = _entries(trigger_key, tone)
     if not opts:
         return None
-    v = dict(opts[seed % len(opts)])
+    v = _as_dict(opts[seed % len(opts)], src, seed)
     ctx = ctx or {}
     for k in ("title", "body"):
         try:

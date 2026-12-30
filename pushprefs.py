@@ -39,6 +39,9 @@ CATEGORIES = (
 # capped as marketing — only promotional/discovery copy is.
 MARKETING_CATEGORIES = {"daily_motivation", "feature_discovery", "subscription_retention"}
 
+# Selectable notification tone (copy personality). Sassy is the default for new users.
+VALID_TONES = ("sweet", "sassy", "roast")
+
 _DEFAULTS = {
     "master": 1,
     "meal_tracking": 1,
@@ -52,6 +55,7 @@ _DEFAULTS = {
     "quiet_start": config.PUSH_QUIET_START,
     "quiet_end": config.PUSH_QUIET_END,
     "timezone": None,  # resolved to config.PUSH_DEFAULT_TZ when used
+    "tone": config.PUSH_DEFAULT_TONE,
 }
 
 
@@ -90,6 +94,9 @@ def set_prefs(user_id: int, changes: dict) -> dict:
             tz = _normalize_tz(v)
             if tz is not None:
                 sets.append("timezone=?"); vals.append(tz)
+        elif k == "tone":
+            if v in VALID_TONES:
+                sets.append("tone=?"); vals.append(v)
     if sets:
         sets.append("updated_at=datetime('now')")
         with db.cursor() as c:
